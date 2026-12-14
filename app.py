@@ -275,8 +275,8 @@ def option_chain_analytics(chain: pd.DataFrame, spot: float, band: int = 500) ->
     max_pain = None
     if strikes:
         pain = {
-            s: ((s - ce_by_strike.index).clip(lower=0) * ce_by_strike.values).sum() +
-               ((pe_by_strike.index - s).clip(lower=0) * pe_by_strike.values).sum()
+            s: (np.maximum(s - ce_by_strike.index.to_numpy(), 0) * ce_by_strike.values).sum() +
+   (np.maximum(pe_by_strike.index.to_numpy() - s, 0) * pe_by_strike.values).sum()
             for s in strikes
         }
         max_pain = float(min(pain, key=pain.get))
