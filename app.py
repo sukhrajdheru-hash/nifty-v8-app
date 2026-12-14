@@ -1139,9 +1139,20 @@ with st.sidebar:
     refresh_sec = st.selectbox("Refresh Speed (Seconds)", [10, 15, 30, 60], index=1)
 
     st.divider()
-    st.subheader("📲 Telegram Phone Alerts")
-    tg_token = st.text_input("Telegram Bot Token", type="password")
-    tg_chat = st.text_input("Telegram Chat ID")
+        st.subheader("📲 Telegram Phone Alerts")
+    saved_tg_token, saved_tg_chat = "", ""
+    try:
+        saved_tg_token = str(st.secrets.get("telegram_bot_token", "")).strip()
+        saved_tg_chat = str(st.secrets.get("telegram_chat_id", "")).strip()
+    except Exception:
+        pass
+
+    if saved_tg_token and saved_tg_chat:
+        st.success("✅ Telegram Saved in Secrets")
+        tg_token, tg_chat = saved_tg_token, saved_tg_chat
+    else:
+        tg_token = st.text_input("Telegram Bot Token", type="password")
+        tg_chat = st.text_input("Telegram Chat ID")
     if st.button("🔔 Send Test Telegram Alert", use_container_width=True):
         ok, status = send_telegram_alert(tg_token, tg_chat, "✅ *NIFTY V8.4 Personal Pro*: Telegram Alerts Connected!")
         if ok:
