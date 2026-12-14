@@ -1,7 +1,7 @@
 # ==============================================================================
-# NIFTY INTRADAY TRADING SOFTWARE — V8.2 PRO (iPhone / Mobile Streamlit Edition)
-# Auto Strike & SL/Target | ADX + VIX + Time No-Trade Filter | 3+3 OI Vote
-# Exact Upstox Brokerage API | Trailing SL | Google Sheets Auto-Sync
+# NIFTY INTRADAY TRADING SOFTWARE — V8.3 PRO (iPhone / Mobile Streamlit Edition)
+# Dual-Expiry | Bid-Ask Spread Guard | ADX/VIX/Time Filter | 3+3 OI Vote
+# Auto Strike & SL/Target | Exact Brokerage API | Google Sheets | Backtest Tab
 # ==============================================================================
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ assert LIVE_TRADING_ENABLED is False and REAL_ORDERS_ENABLED is False
 
 
 @dataclass
-class V82Config:
+class V83Config:
     underlying_key: str = "NSE_INDEX|Nifty 50"
     vix_key: str = "NSE_INDEX|India VIX"
     candle_unit: str = "minutes"
@@ -43,7 +43,7 @@ class V82Config:
     adx_min_trend: float = 20.0
     vix_min: float = 9.0
     vix_max: float = 28.0
-    max_spread_pct: float = 1.25
+    max_spread_pct: float = 0.75
     max_trades_per_day: int = 3
     max_daily_loss_inr: float = 1500.0
     default_risk_per_trade_inr: float = 650.0
@@ -54,7 +54,7 @@ class V82Config:
     trail_step_pct: float = 10.0
 
 
-CFG = V82Config()
+CFG = V83Config()
 
 PAPER_COLUMNS = [
     "trade_id", "entry_time_ist", "exit_time_ist", "expiry", "instrument_key",
@@ -95,6 +95,20 @@ def check_time_window(now_dt: datetime, strict_filter: bool = True) -> tuple[boo
     return True, "TRADING_HOURS_OK"
 
 
+def check_bid_ask_spread(bid: float, ask: float, max_spread_pct: float) -> tuple[bool, float, str]:
+    """Enforces Bid-Ask spread limit during live hours; allows LTP fallback when market is closed."""
+    b = float(bid) if finite(bid) else 0.0
+    a = float(ask) if finite(ask) else 0.0
+    if b == 0.0 and a == 0.0:
+        return True, 0.0, "OFF_MARKET_LTP"
+    if b <= 0.0 or a < b:
+        return False, 999.0, "INVALID_OR_CROSSED_QUOTE"
+    spread_pct = ((a - b) / ((a + b) / 2.0)) * 100.0
+    if spread_pct > max_spread_pct:
+        return False, round(spread_pct, 3), f"WIDE_SPREAD ({spread_pct:.2f}%)"
+    return True, round(spread_pct, 3), "LIVE_SPREAD_OK"
+
+
 # ------------------------------------------------------------------------------
 # 3. READ-ONLY UPSTOX CLIENT & BROKERAGE API
 # ------------------------------------------------------------------------------
@@ -102,9 +116,9 @@ class UpstoxReadOnlyClient:
     BASE = "https://api.upstox.com"
 
     def __init__(self, access_token: str, timeout=(5, 20)):
-        if not access_token or not access_token.strip():
+        if not access_token or not str(access_token).strip():
             raise ValueError("Access token khaali hai.")
-        self._token = access_token.strip()
+        self._token = str(access_token).strip()
         self.timeout = timeout
         self._session = requests.Session()
         self._session.headers.update({
@@ -231,9 +245,9 @@ def filter_completed_candles(df: pd.DataFrame, interval_minutes: int) -> pd.Data
 
 
 # ------------------------------------------------------------------------------
-# 4. V8.2 INDICATORS (EMA, RSI, MACD, DAILY VWAP, ATR-14, ADX-14)
+# 4. V8.3 INDICATORS (EMA, RSI, MACD, DAILY VWAP, ATR-14, ADX-14)
 # ------------------------------------------------------------------------------
-def add_indicators_v82(df: pd.DataFrame) -> pd.DataFrame:
+def add_indicators_v83(df: pd.DataFrame) -> pd.DataFrame:
     x = df.copy()
     x["ema_9"] = x["close"].ewm(span=9, adjust=False).mean()
     x["ema_21"] = x["close"].ewm(span=21, adjust=False).mean()
@@ -242,7 +256,7 @@ def add_indicators_v82(df: pd.DataFrame) -> pd.DataFrame:
     avg_gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
     avg_loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
-    x["rsi_14"] = 100 - (100 / (1 + rs))
+    x["rsi_14"] = 100.0 - (100.0 / (1.0 + rs))
 
     fast = x["close"].ewm(span=12, adjust=False).mean()
     slow = x["close"].ewm(span=26, adjust=False).mean()
@@ -256,7 +270,7 @@ def add_indicators_v82(df: pd.DataFrame) -> pd.DataFrame:
     cum_vol = x["volume"].groupby(ist_dates).cumsum().replace(0, np.nan)
     x["vwap"] = cum_tp_vol / cum_vol
 
-    # ATR-14 & ADX-14 (Trend Strength / Choppy Market Filter)
+    # ATR-14 & ADX-14
     prev_close = x["close"].shift(1)
     tr = pd.concat([
         x["high"] - x["low"],
@@ -294,17 +308,31 @@ def resample_futures_oi(df: pd.DataFrame, target_minutes: int = 5) -> pd.DataFra
 
 
 # ------------------------------------------------------------------------------
-# 5. OPTION CHAIN, 3+3 OI BUILDUP VOTE & AUTO STRIKE / SL / TARGET PICKER
+# 5. DUAL-EXPIRY OPTION CHAIN, 3+3 OI VOTE & AUTO STRIKE / SL / TARGET PICKER
 # ------------------------------------------------------------------------------
-def fetch_nearest_option_expiry(client: UpstoxReadOnlyClient) -> dict:
+def fetch_dual_option_expiries(client: UpstoxReadOnlyClient) -> dict:
     payload = client.get("/v2/option/contract", {"instrument_key": CFG.underlying_key})
     df = pd.DataFrame(payload.get("data", []))
     df["expiry_date"] = pd.to_datetime(df["expiry"], errors="coerce").dt.date
+    df["lot_size"] = pd.to_numeric(df["lot_size"], errors="coerce")
     today = now_ist().date()
-    df = df[(df["expiry_date"] >= today) & (pd.to_numeric(df["lot_size"], errors="coerce") > 0)]
-    df = df.sort_values("expiry_date")
-    row = df.iloc[0]
-    return {"expiry": str(row["expiry_date"]), "lot_size": int(row["lot_size"])}
+    df = df.dropna(subset=["expiry_date", "lot_size"])
+    df = df[(df["expiry_date"] >= today) & (df["lot_size"] > 0)].sort_values("expiry_date")
+    if df.empty:
+        raise ValueError("Koi active NIFTY option expiry nahi mili.")
+
+    cur_d = df["expiry_date"].min()
+    cur_row = df[df["expiry_date"] == cur_d].iloc[0]
+    current_meta = {"expiry": str(cur_d), "lot_size": int(cur_row["lot_size"])}
+
+    later = df[df["expiry_date"] > cur_d]
+    next_meta = None
+    if not later.empty:
+        nxt_d = later["expiry_date"].min()
+        nxt_row = later[later["expiry_date"] == nxt_d].iloc[0]
+        next_meta = {"expiry": str(nxt_d), "lot_size": int(nxt_row["lot_size"])}
+
+    return {"current": current_meta, "next": next_meta}
 
 
 def fetch_option_chain(client: UpstoxReadOnlyClient, expiry: str) -> pd.DataFrame:
@@ -353,7 +381,6 @@ def classify_oi_buildup(oi_chg: float, price_chg: float) -> str:
 
 
 def compute_3x3_oi_vote(chain: pd.DataFrame, spot: float, prev_chain: Optional[pd.DataFrame] = None) -> dict:
-    """V6-style 3 CE (at/above ATM) + 3 PE (at/below ATM) OI buildup vote."""
     strikes = sorted(chain["strike"].dropna().unique())
     if not strikes:
         return {"atm": None, "bullish_ce": 0, "bullish_pe": 0, "bearish_ce": 0, "bearish_pe": 0, "vote_bias": "NEUTRAL", "table": pd.DataFrame()}
@@ -363,7 +390,6 @@ def compute_3x3_oi_vote(chain: pd.DataFrame, spot: float, prev_chain: Optional[p
     pe_3 = chain[(chain["option_type"] == "PE") & (chain["strike"] <= atm)].sort_values("strike", ascending=False).head(3).copy()
     six = pd.concat([ce_3, pe_3], ignore_index=True)
 
-    # Prefer intra-session snapshot diff if available; otherwise use day-over-day diff
     use_prev_snap = False
     if prev_chain is not None and not prev_chain.empty:
         merged = six.merge(
@@ -443,20 +469,20 @@ def option_chain_analytics(chain: pd.DataFrame, spot: float, band: int = 500) ->
     }
 
 
-def auto_pick_strike_and_levels(
+def auto_pick_strike_v83(
     chain: pd.DataFrame,
     spot: float,
     side: str,
     expiry: str,
     lot_size: int,
-    risk_budget: float
+    risk_budget: float,
+    max_spread_pct: float
 ) -> Optional[dict]:
-    """Automatically selects best liquid strike near ATM and calculates Entry, SL, Target, Lots & Risk."""
+    """Selects liquid strike near ATM passing Bid-Ask Spread Guard and calculates Entry, SL, Target & Lots."""
     sub = chain[(chain["option_type"] == side) & (chain["ltp"] >= 20.0) & (chain["oi"] > 0)].copy()
     if sub.empty:
         return None
 
-    # Candidate strikes within 150 points of Spot (ITM-1, ATM, OTM-1, OTM-2)
     if side == "CE":
         candidates = sub[(sub["strike"] >= spot - 50) & (sub["strike"] <= spot + 150)].copy()
     else:
@@ -464,24 +490,26 @@ def auto_pick_strike_and_levels(
 
     if candidates.empty:
         sub["dist"] = (sub["strike"] - spot).abs()
-        candidates = sub.sort_values("dist").head(3).copy()
+        candidates = sub.sort_values("dist").head(4).copy()
 
     candidates["dist"] = (candidates["strike"] - spot).abs()
     candidates = candidates.sort_values(["dist", "oi"], ascending=[True, False])
 
-    best_pick = None
     for _, row in candidates.iterrows():
+        sp_ok, sp_pct, sp_note = check_bid_ask_spread(row.get("bid_price"), row.get("ask_price"), max_spread_pct)
+        if not sp_ok:
+            continue
         ask = float(row["ask_price"]) if finite(row.get("ask_price")) and float(row["ask_price"]) > 0 else float(row["ltp"])
         if ask <= 0:
             continue
-        # Calculate dynamic SL (12% of premium, minimum 4 points)
+
         sl_points = max(round(ask * (CFG.default_sl_pct / 100.0), 1), 4.0)
         risk_per_lot = sl_points * lot_size
         if risk_per_lot <= risk_budget:
             lots = max(1, int(risk_budget // risk_per_lot))
             stop_price = round(ask - sl_points, 2)
             target_price = round(ask + (sl_points * CFG.reward_risk_ratio), 2)
-            best_pick = {
+            return {
                 "expiry": expiry,
                 "option_type": side,
                 "strike": float(row["strike"]),
@@ -492,37 +520,15 @@ def auto_pick_strike_and_levels(
                 "entry_price": round(ask, 2),
                 "stop_price": stop_price,
                 "target_price": target_price,
+                "spread_pct": sp_pct,
+                "spread_note": sp_note,
                 "risk_inr": round(sl_points * lots * lot_size, 2),
                 "reward_inr": round((target_price - ask) * lots * lot_size, 2)
             }
-            break
-
-    # Fallback: pick ATM strike and size SL to fit 1 lot within risk_budget if possible
-    if best_pick is None:
-        row = candidates.iloc[0]
-        ask = float(row["ask_price"]) if finite(row.get("ask_price")) and float(row["ask_price"]) > 0 else float(row["ltp"])
-        max_sl_pts = max(round((risk_budget / lot_size) - 0.1, 1), 3.0)
-        sl_points = min(max(round(ask * 0.12, 1), 4.0), max_sl_pts)
-        stop_price = round(max(1.0, ask - sl_points), 2)
-        target_price = round(ask + (sl_points * CFG.reward_risk_ratio), 2)
-        best_pick = {
-            "expiry": expiry,
-            "option_type": side,
-            "strike": float(row["strike"]),
-            "instrument_key": str(row.get("instrument_key") or f"NIFTY_{expiry}_{int(row['strike'])}_{side}"),
-            "lot_size": int(lot_size),
-            "lots": 1,
-            "quantity": int(lot_size),
-            "entry_price": round(ask, 2),
-            "stop_price": stop_price,
-            "target_price": target_price,
-            "risk_inr": round((ask - stop_price) * lot_size, 2),
-            "reward_inr": round((target_price - ask) * lot_size, 2)
-        }
-    return best_pick
+    return None
 
 
-def evaluate_signal_v82(
+def evaluate_signal_v83(
     ind_df: pd.DataFrame,
     fut_5m: pd.DataFrame,
     analytics: dict,
@@ -531,12 +537,10 @@ def evaluate_signal_v82(
     strict_time_filter: bool = True,
     require_oi_vote: bool = True
 ) -> dict:
-    # 1. Time Window Gate
     time_ok, time_reason = check_time_window(now_ist(), strict_filter=strict_time_filter)
     if not time_ok:
         return {"decision": "NO_TRADE", "bias": "NEUTRAL", "reason": time_reason}
 
-    # 2. Warmup & Indicator Readiness
     if len(ind_df) < CFG.warmup_bars:
         return {"decision": "NO_TRADE", "bias": "NEUTRAL", "reason": f"WARMUP ({len(ind_df)}/{CFG.warmup_bars})"}
 
@@ -545,11 +549,9 @@ def evaluate_signal_v82(
     adx = float(last["adx_14"]) if finite(last.get("adx_14")) else 0.0
     fut_oi_chg = float(fut_5m.iloc[-1]["futures_oi_change"]) if not fut_5m.empty and finite(fut_5m.iloc[-1]["futures_oi_change"]) else 0.0
 
-    # 3. Sideways / Choppy Market Gate (ADX < 20)
     if adx < CFG.adx_min_trend:
         return {"decision": "NO_TRADE", "bias": "SIDEWAYS", "reason": f"CHOPPY_MARKET (ADX {adx:.1f} < {CFG.adx_min_trend:.0f})"}
 
-    # 4. India VIX Gate
     if vix is not None and (vix < CFG.vix_min or vix > CFG.vix_max):
         return {"decision": "NO_TRADE", "bias": "VOLATILE_EXTREME", "reason": f"VIX_OUT_OF_RANGE ({vix})"}
 
@@ -580,17 +582,16 @@ def evaluate_signal_v82(
     )
 
     if bullish:
-        return {"decision": "WATCH_CALL", "bias": "BULLISH", "reason": "ALL_V82_PRO_GATES_PASS"}
+        return {"decision": "WATCH_CALL", "bias": "BULLISH", "reason": "ALL_V83_PRO_GATES_PASS"}
     if bearish:
-        return {"decision": "WATCH_PUT", "bias": "BEARISH", "reason": "ALL_V82_PRO_GATES_PASS"}
+        return {"decision": "WATCH_PUT", "bias": "BEARISH", "reason": "ALL_V83_PRO_GATES_PASS"}
     return {"decision": "NO_TRADE", "bias": "NEUTRAL", "reason": f"NO_CONFLUENCE (OI Vote: {vote_bias})"}
 
 
 # ------------------------------------------------------------------------------
-# 6. GOOGLE SHEETS AUTO-SYNC + PAPER LEDGER + TRAILING STOP-LOSS
+# 6. GOOGLE SHEETS AUTO-SYNC + PAPER LEDGER + TRAILING STOP-LOSS + BACKTEST
 # ------------------------------------------------------------------------------
 def get_gsheet_worksheet():
-    """Connects to Google Sheets if credentials are provided in st.secrets or sidebar."""
     creds_dict = None
     sheet_url = None
     try:
@@ -769,7 +770,6 @@ def sync_open_paper_trades(chain: pd.DataFrame, client: Optional[UpstoxReadOnlyC
         pnl = (bid - entry) * qty
         profit_pct = ((bid - entry) / entry) * 100.0
 
-        # Trailing Stop-Loss
         trailed = False
         if profit_pct >= CFG.trail_trigger_pct:
             new_stop = round(bid * (1.0 - CFG.trail_step_pct / 100.0), 2)
@@ -779,7 +779,6 @@ def sync_open_paper_trades(chain: pd.DataFrame, client: Optional[UpstoxReadOnlyC
                 trailed = True
                 modified = True
 
-        # Auto Exit on SL or Target
         if bid <= stop:
             close_paper_trade(str(trade["trade_id"]), bid, client=client, reason="AUTO_PAPER_SL")
             st.toast(f"SL Hit: {trade['trade_id']} closed @ ₹{bid:.2f}", icon="🛑")
@@ -802,60 +801,115 @@ def sync_open_paper_trades(chain: pd.DataFrame, client: Optional[UpstoxReadOnlyC
     return live_summary
 
 
+def run_candle_backtest(df_raw: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
+    """No-look-ahead (1-bar shifted) EMA + Daily VWAP + ADX-14 backtest on uploaded CSV."""
+    x = df_raw.copy()
+    x.columns = [str(c).strip().lower() for c in x.columns]
+    ts_col = next((c for c in ["timestamp", "datetime", "time", "snapshot_ts_utc"] if c in x.columns), None)
+    if not ts_col or not {"open", "high", "low", "close"}.issubset(x.columns):
+        raise ValueError("CSV vich timestamp, open, high, low, close columns hone zaroori han.")
+    if "volume" not in x.columns:
+        x["volume"] = 1000.0
+    x["timestamp"] = pd.to_datetime(x[ts_col], errors="coerce", utc=True)
+    for c in ["open", "high", "low", "close", "volume"]:
+        x[c] = pd.to_numeric(x[c], errors="coerce")
+    x = x.dropna(subset=["timestamp", "open", "high", "low", "close"]).sort_values("timestamp").reset_index(drop=True)
+    if len(x) < 60:
+        raise ValueError("Backtest layi ghato-ghat 60 candle rows chahidiyan han.")
+
+    ind = add_indicators_v83(x)
+    bull = (ind["ema_9"] > ind["ema_21"]) & (ind["close"] > ind["vwap"]) & (ind["adx_14"] >= 20) & (ind["rsi_14"].between(50, 70))
+    bear = (ind["ema_9"] < ind["ema_21"]) & (ind["close"] < ind["vwap"]) & (ind["adx_14"] >= 20) & (ind["rsi_14"].between(30, 50))
+    ind["raw_sig"] = np.where(bull, 1, np.where(bear, -1, 0))
+    # 1-bar lag to prevent look-ahead bias
+    ind["pos"] = ind["raw_sig"].shift(1).fillna(0)
+    ind["bar_ret"] = ind["close"].pct_change().fillna(0)
+    ind["turnover"] = ind["pos"].diff().abs().fillna(ind["pos"].abs())
+    ind["net_ret"] = (ind["pos"] * ind["bar_ret"]) - (ind["turnover"] * 0.0004)
+    ind["equity"] = (1.0 + ind["net_ret"]).cumprod()
+    ind["drawdown"] = (ind["equity"] / ind["equity"].cummax()) - 1.0
+
+    active = ind.loc[ind["pos"] != 0, "net_ret"]
+    stats = {
+        "total_bars": int(len(ind)),
+        "active_bars": int(len(active)),
+        "total_return_pct": round(float((ind["equity"].iloc[-1] - 1.0) * 100.0), 2),
+        "win_rate_pct": round(float((active > 0).mean() * 100.0), 2) if len(active) else 0.0,
+        "max_drawdown_pct": round(float(ind["drawdown"].min() * 100.0), 2)
+    }
+    return stats, ind
+
+
 def fetch_and_update_market_data(
     token: str,
     risk_budget: float,
+    max_spread_pct: float,
     strict_time_filter: bool,
     require_oi_vote: bool
 ):
     client = UpstoxReadOnlyClient(token)
     profile = client.get("/v2/user/profile").get("data", {})
     fut_meta = fetch_nearest_nifty_future()
-    exp_meta = fetch_nearest_option_expiry(client)
+    exp_both = fetch_dual_option_expiries(client)
+    exp_cur = exp_both["current"]
+    exp_nxt = exp_both["next"]
     vix_val = fetch_india_vix(client)
 
     spot_raw = fetch_intraday_candles(client, CFG.underlying_key, CFG.candle_interval)
-    spot_5m = add_indicators_v82(filter_completed_candles(spot_raw, CFG.candle_interval))
+    spot_5m = add_indicators_v83(filter_completed_candles(spot_raw, CFG.candle_interval))
 
     fut_raw = fetch_intraday_candles(client, fut_meta["instrument_key"], CFG.futures_interval)
     fut_1m = filter_completed_candles(fut_raw, CFG.futures_interval)
     fut_5m = resample_futures_oi(fut_1m, target_minutes=CFG.candle_interval)
 
-    chain = fetch_option_chain(client, exp_meta["expiry"])
+    chain_cur = fetch_option_chain(client, exp_cur["expiry"])
     spot_ltp = float(spot_5m.iloc[-1]["close"])
-    analytics = option_chain_analytics(chain, spot_ltp)
-    oi_vote = compute_3x3_oi_vote(chain, spot_ltp, prev_chain=st.session_state.get("prev_chain"))
-    st.session_state["prev_chain"] = chain.copy()
+    analytics_cur = option_chain_analytics(chain_cur, spot_ltp)
 
-    signal = evaluate_signal_v82(
-        spot_5m, fut_5m, analytics, oi_vote, vix_val,
+    # Next expiry option chain & PCR (for rollover context)
+    chain_nxt = pd.DataFrame()
+    analytics_nxt = None
+    if exp_nxt is not None:
+        try:
+            chain_nxt = fetch_option_chain(client, exp_nxt["expiry"])
+            analytics_nxt = option_chain_analytics(chain_nxt, spot_ltp)
+        except Exception:
+            pass
+
+    oi_vote = compute_3x3_oi_vote(chain_cur, spot_ltp, prev_chain=st.session_state.get("prev_chain"))
+    st.session_state["prev_chain"] = chain_cur.copy()
+
+    signal = evaluate_signal_v83(
+        spot_5m, fut_5m, analytics_cur, oi_vote, vix_val,
         strict_time_filter=strict_time_filter,
         require_oi_vote=require_oi_vote
     )
 
-    # Auto Strike & SL/Target Picker (for active signal OR preview setup)
     auto_pick = None
     if signal["decision"] == "WATCH_CALL":
-        auto_pick = auto_pick_strike_and_levels(chain, spot_ltp, "CE", exp_meta["expiry"], exp_meta["lot_size"], risk_budget)
+        auto_pick = auto_pick_strike_v83(chain_cur, spot_ltp, "CE", exp_cur["expiry"], exp_cur["lot_size"], risk_budget, max_spread_pct)
     elif signal["decision"] == "WATCH_PUT":
-        auto_pick = auto_pick_strike_and_levels(chain, spot_ltp, "PE", exp_meta["expiry"], exp_meta["lot_size"], risk_budget)
+        auto_pick = auto_pick_strike_v83(chain_cur, spot_ltp, "PE", exp_cur["expiry"], exp_cur["lot_size"], risk_budget, max_spread_pct)
 
-    preview_ce = auto_pick_strike_and_levels(chain, spot_ltp, "CE", exp_meta["expiry"], exp_meta["lot_size"], risk_budget)
-    preview_pe = auto_pick_strike_and_levels(chain, spot_ltp, "PE", exp_meta["expiry"], exp_meta["lot_size"], risk_budget)
+    preview_ce = auto_pick_strike_v83(chain_cur, spot_ltp, "CE", exp_cur["expiry"], exp_cur["lot_size"], risk_budget, max_spread_pct)
+    preview_pe = auto_pick_strike_v83(chain_cur, spot_ltp, "PE", exp_cur["expiry"], exp_cur["lot_size"], risk_budget, max_spread_pct)
 
-    live_summary = sync_open_paper_trades(chain, client=client)
+    live_summary = sync_open_paper_trades(chain_cur, client=client)
 
     st.session_state["market_data"] = {
         "updated_ist": now_ist().strftime("%H:%M:%S IST"),
         "broker": profile.get("broker", "UPSTOX"),
         "fut_meta": fut_meta,
-        "exp_meta": exp_meta,
+        "exp_cur": exp_cur,
+        "exp_nxt": exp_nxt,
         "spot_5m": spot_5m,
         "fut_5m": fut_5m,
-        "chain": chain,
+        "chain_cur": chain_cur,
+        "chain_nxt": chain_nxt,
         "spot_ltp": spot_ltp,
         "vix": vix_val,
-        "analytics": analytics,
+        "analytics_cur": analytics_cur,
+        "analytics_nxt": analytics_nxt,
         "oi_vote": oi_vote,
         "signal": signal,
         "auto_pick": auto_pick,
@@ -866,13 +920,13 @@ def fetch_and_update_market_data(
 
 
 # ------------------------------------------------------------------------------
-# 7. STREAMLIT MOBILE-FIRST PRO UI (V8.2)
+# 7. STREAMLIT MOBILE-FIRST PRO UI (V8.3 PRO)
 # ------------------------------------------------------------------------------
-st.set_page_config(page_title="NIFTY V8.2 Pro", page_icon="📈", layout="wide")
+st.set_page_config(page_title="NIFTY V8.3 PRO", page_icon="📈", layout="wide")
 init_session_state()
 
-st.title("📈 NIFTY V8.2 PRO — Intraday Desk")
-st.caption("Auto Strike & SL/Target • ADX/VIX/Time Filter • 3+3 OI Vote • Exact Brokerage • Paper Only")
+st.title("📈 NIFTY V8.3 PRO — Intraday Desk")
+st.caption("Dual-Expiry • Bid-Ask Spread Guard • ADX/VIX/Time Filter • 3+3 OI Vote • Exact Brokerage • Paper Only")
 
 with st.sidebar:
     st.header("🔐 Upstox & Controls")
@@ -884,6 +938,7 @@ with st.sidebar:
     st.divider()
     st.subheader("🛡️ Strategy & Risk Settings")
     risk_budget = st.number_input("Max Risk Per Trade (₹)", min_value=200.0, max_value=10000.0, value=CFG.default_risk_per_trade_inr, step=50.0)
+    max_spread_pct = st.number_input("Max Bid-Ask Spread (%)", min_value=0.1, max_value=5.0, value=CFG.max_spread_pct, step=0.1)
     strict_time_filter = st.checkbox("Block 9:15-9:25 & 3:15-3:30 IST", value=True)
     require_oi_vote = st.checkbox("Require 3+3 OI Buildup Vote", value=True)
 
@@ -903,10 +958,10 @@ if refresh_clicked:
     if not token:
         st.error("Pehlan Sidebar vich Upstox Access Token paste karo.")
     else:
-        with st.spinner("Pro Analytics, ADX, VIX te Option Chain fetch ho reha hai..."):
+        with st.spinner("V8.3 Pro Dual-Expiry, ADX, VIX te Option Chain fetch ho reha hai..."):
             try:
-                fetch_and_update_market_data(token, risk_budget, strict_time_filter, require_oi_vote)
-                st.toast("V8.2 Pro Data Updated!", icon="✅")
+                fetch_and_update_market_data(token, risk_budget, max_spread_pct, strict_time_filter, require_oi_vote)
+                st.toast("V8.3 Pro Data Updated!", icon="✅")
             except Exception as e:
                 st.error(f"Error: {e}")
 
@@ -914,11 +969,11 @@ if refresh_clicked:
 def render_main_desk():
     if auto_refresh and token:
         try:
-            fetch_and_update_market_data(token, risk_budget, strict_time_filter, require_oi_vote)
+            fetch_and_update_market_data(token, risk_budget, max_spread_pct, strict_time_filter, require_oi_vote)
         except Exception as e:
             st.warning(f"Auto-refresh error: {e}")
 
-    tab1, tab2, tab3, tab4 = st.tabs(["🎯 Pro Desk", "⛓️ Option Chain", "📝 Paper Trades", "💾 Backup CSV"])
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(["🎯 Pro Desk", "⛓️ Dual Option Chain", "📝 Paper Trades", "📊 Backtest", "💾 Backup CSV"])
     md = st.session_state["market_data"]
     live_trades = st.session_state["live_pnl_summary"]
 
@@ -926,7 +981,6 @@ def render_main_desk():
         if not md:
             st.info("Sidebar khol ke Upstox Access Token paste karo te **Fetch Live Market Data** te tap karo.")
         else:
-            # 1. Active Open Paper Trade Live P&L Banner
             if live_trades:
                 for lt in live_trades:
                     trail_tag = " | 🔄 SL Trailed!" if lt["trailed"] else ""
@@ -937,25 +991,25 @@ def render_main_desk():
                     )
 
             sig = md["signal"]
-            an = md["analytics"]
+            an = md["analytics_cur"]
+            an_nxt = md.get("analytics_nxt")
             oi_vote = md["oi_vote"]
             spot_last = md["spot_5m"].iloc[-1]
             fut_last = md["fut_5m"].iloc[-1] if not md["fut_5m"].empty else None
 
-            # 2. AUTO STRIKE + AUTO SL/TARGET ACTION BANNER
             pick = md["auto_pick"]
             if pick is not None:
                 st.success(
                     f"🎯 **AUTO SIGNAL PICK:** Buy **{int(pick['strike'])} {pick['option_type']}** @ **₹{pick['entry_price']}** | "
                     f"SL: **₹{pick['stop_price']}** | Target: **₹{pick['target_price']}** | "
-                    f"Qty: **{pick['lots']} Lot ({pick['quantity']})** | Risk: **₹{pick['risk_inr']:.0f}**"
+                    f"Qty: **{pick['lots']} Lot ({pick['quantity']})** | Risk: **₹{pick['risk_inr']:.0f}** ({pick['spread_note']})"
                 )
                 if st.button("⚡ Execute Auto-Picked Paper Trade Now", type="primary", use_container_width=True):
                     try:
                         tid = open_paper_trade(
                             pick["expiry"], pick["option_type"], pick["strike"], pick["lot_size"],
                             pick["entry_price"], pick["stop_price"], pick["target_price"],
-                            risk_budget, instrument_key=pick["instrument_key"], notes="AUTO_V82_SIGNAL"
+                            risk_budget, instrument_key=pick["instrument_key"], notes="AUTO_V83_SIGNAL"
                         )
                         st.toast(f"Paper Trade Opened: {tid}", icon="🚀")
                         st.rerun()
@@ -964,13 +1018,13 @@ def render_main_desk():
             else:
                 st.warning(f"⏸️ **STATUS:** `{sig['decision']}` — **{sig['reason']}**")
 
-            # 3. Core Pro Metrics Grid
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("NIFTY Spot", f"{md['spot_ltp']:.2f}")
             c2.metric("ADX-14 (Trend)", f"{spot_last['adx_14']:.1f}" if finite(spot_last.get("adx_14")) else "N/A",
                       "Trending" if finite(spot_last.get("adx_14")) and spot_last["adx_14"] >= CFG.adx_min_trend else "Choppy <20")
             c3.metric("India VIX", f"{md['vix']}" if md["vix"] is not None else "N/A")
-            c4.metric("ATM PCR", an["atm_pcr"])
+            nxt_pcr_txt = f"Next PCR: {an_nxt['atm_pcr']}" if an_nxt and an_nxt.get("atm_pcr") else None
+            c4.metric("Current PCR", an["atm_pcr"], nxt_pcr_txt)
 
             c5, c6, c7, c8 = st.columns(4)
             c5.metric("3+3 OI Vote", oi_vote["vote_bias"], f"CE:{oi_vote['bullish_ce']}/3 | PE:{oi_vote['bullish_pe']}/3")
@@ -979,7 +1033,6 @@ def render_main_desk():
             if fut_last is not None:
                 c8.metric("Futures OI (5m)", f"{fut_last['futures_oi']:,.0f}", f"{fut_last['futures_oi_change']:+,.0f}")
 
-            # 4. Candlestick + EMA + Daily VWAP Chart
             df_plot = md["spot_5m"].tail(60).copy()
             df_plot["time_ist"] = df_plot["timestamp"].dt.tz_convert(IST)
             fig = go.Figure(data=[
@@ -991,29 +1044,40 @@ def render_main_desk():
                 go.Scatter(x=df_plot["time_ist"], y=df_plot["ema_21"], name="EMA 21", line=dict(width=1.5)),
                 go.Scatter(x=df_plot["time_ist"], y=df_plot["vwap"], name="Daily VWAP", line=dict(width=2, dash="dot"))
             ])
-            fig.update_layout(xaxis_rangeslider_visible=False, height=390, margin=dict(l=10, r=10, t=25, b=10))
+            fig.update_layout(xaxis_rangeslider_visible=False, height=380, margin=dict(l=10, r=10, t=25, b=10))
             st.plotly_chart(fig, use_container_width=True)
 
-            # 5. V6-Style 3 CE + 3 PE OI Buildup Vote Table
             with st.expander(f"🗳️ 3 CE + 3 PE ATM OI Vote Details (ATM: {oi_vote['atm']})", expanded=True):
                 if not oi_vote["table"].empty:
                     st.dataframe(oi_vote["table"], use_container_width=True, hide_index=True)
 
-            # 6. Auto Strike Reference Preview (Even during NO_TRADE)
-            with st.expander("📐 Auto Strike & Risk Calculator Preview (CE & PE)"):
+            with st.expander("📐 Auto Strike & Spread-Checked Preview (CE & PE)"):
                 p_ce, p_pe = md.get("preview_ce"), md.get("preview_pe")
                 if p_ce:
-                    st.write(f"**Call Setup:** Buy `{int(p_ce['strike'])} CE` @ `₹{p_ce['entry_price']}` | SL `₹{p_ce['stop_price']}` | Target `₹{p_ce['target_price']}` | Qty `{p_ce['quantity']}` (Risk `₹{p_ce['risk_inr']:.0f}`)")
+                    st.write(f"**Call Setup:** Buy `{int(p_ce['strike'])} CE` @ `₹{p_ce['entry_price']}` | SL `₹{p_ce['stop_price']}` | Target `₹{p_ce['target_price']}` | Qty `{p_ce['quantity']}` | Risk `₹{p_ce['risk_inr']:.0f}` ({p_ce['spread_note']})")
+                else:
+                    st.write("**Call Setup:** Blocked by Bid-Ask Spread Guard or Risk Budget.")
                 if p_pe:
-                    st.write(f"**Put Setup:** Buy `{int(p_pe['strike'])} PE` @ `₹{p_pe['entry_price']}` | SL `₹{p_pe['stop_price']}` | Target `₹{p_pe['target_price']}` | Qty `{p_pe['quantity']}` (Risk `₹{p_pe['risk_inr']:.0f}`)")
+                    st.write(f"**Put Setup:** Buy `{int(p_pe['strike'])} PE` @ `₹{p_pe['entry_price']}` | SL `₹{p_pe['stop_price']}` | Target `₹{p_pe['target_price']}` | Qty `{p_pe['quantity']}` | Risk `₹{p_pe['risk_inr']:.0f}` ({p_pe['spread_note']})")
+                else:
+                    st.write("**Put Setup:** Blocked by Bid-Ask Spread Guard or Risk Budget.")
 
     with tab2:
         if not md:
             st.info("Option Chain dekhan layi pehlan Live Data fetch karo.")
         else:
-            st.subheader(f"Expiry: {md['exp_meta']['expiry']} | Lot Size: {md['exp_meta']['lot_size']}")
+            exp_choice = st.radio(
+                "Select Expiry",
+                ["Current Expiry", "Next Expiry"] if not md["chain_nxt"].empty else ["Current Expiry"],
+                horizontal=True
+            )
+            active_chain = md["chain_cur"] if exp_choice == "Current Expiry" else md["chain_nxt"]
+            active_meta = md["exp_cur"] if exp_choice == "Current Expiry" else md["exp_nxt"]
+            active_an = md["analytics_cur"] if exp_choice == "Current Expiry" else md["analytics_nxt"]
+
+            st.subheader(f"Expiry: {active_meta['expiry']} | Lot Size: {active_meta['lot_size']} | PCR: {active_an['atm_pcr']} | Max Pain: {active_an['max_pain']}")
             spot = md["spot_ltp"]
-            near = md["chain"][(md["chain"]["strike"] >= spot - 400) & (md["chain"]["strike"] <= spot + 400)]
+            near = active_chain[(active_chain["strike"] >= spot - 400) & (active_chain["strike"] <= spot + 400)]
 
             chart_mode = st.radio("OI Chart View", ["Total OI", "Today's OI Change"], horizontal=True)
             col_name = "oi" if chart_mode == "Total OI" else "oi_change"
@@ -1024,7 +1088,7 @@ def render_main_desk():
             oi_fig.add_trace(go.Bar(x=ce_chart["strike"], y=ce_chart[col_name], name="CE (Resistance)", marker_color="#ef5350"))
             oi_fig.add_trace(go.Bar(x=pe_chart["strike"], y=pe_chart[col_name], name="PE (Support)", marker_color="#26a69a"))
             oi_fig.add_vline(x=spot, line_dash="dash", line_color="orange", annotation_text="Spot")
-            oi_fig.update_layout(barmode="group", height=330, margin=dict(l=10, r=10, t=25, b=10))
+            oi_fig.update_layout(barmode="group", height=320, margin=dict(l=10, r=10, t=25, b=10))
             st.plotly_chart(oi_fig, use_container_width=True)
 
             ce = near[near["option_type"] == "CE"][["strike", "ltp", "oi", "oi_change"]].rename(
@@ -1043,8 +1107,8 @@ def render_main_desk():
             st.divider()
 
         st.subheader("Manual Paper Trade Entry (Risk-Gated)")
-        default_exp = md["exp_meta"]["expiry"] if md else now_ist().date().isoformat()
-        default_lot = md["exp_meta"]["lot_size"] if md else 65
+        default_exp = md["exp_cur"]["expiry"] if md else now_ist().date().isoformat()
+        default_lot = md["exp_cur"]["lot_size"] if md else 65
         with st.form("paper_entry_form"):
             col_a, col_b, col_c = st.columns(3)
             opt_type = col_a.selectbox("Option Type", ["CE", "PE"])
@@ -1054,13 +1118,13 @@ def render_main_desk():
             entry_p = col_d.number_input("Entry Price", value=100.0, step=0.5)
             stop_p = col_e.number_input("Stop Loss", value=92.0, step=0.5)
             target_p = col_f.number_input("Target", value=116.0, step=0.5)
-            notes = st.text_input("Notes", value="Manual V8.2 Paper Trade")
+            notes = st.text_input("Notes", value="Manual V8.3 Paper Trade")
             submitted = st.form_submit_button("➕ Open Paper Trade")
             if submitted:
                 try:
                     ikey = ""
-                    if md and not md["chain"].empty:
-                        m = md["chain"][(md["chain"]["strike"] == float(strike)) & (md["chain"]["option_type"] == opt_type)]
+                    if md and not md["chain_cur"].empty:
+                        m = md["chain_cur"][(md["chain_cur"]["strike"] == float(strike)) & (md["chain_cur"]["option_type"] == opt_type)]
                         if not m.empty:
                             ikey = str(m.iloc[0]["instrument_key"])
                     tid = open_paper_trade(default_exp, opt_type, strike, int(lot_size), entry_p, stop_p, target_p, risk_budget, instrument_key=ikey, notes=notes)
@@ -1087,8 +1151,27 @@ def render_main_desk():
             st.dataframe(ledger, use_container_width=True, hide_index=True)
 
     with tab4:
+        st.subheader("📊 Historical Candle Strategy Backtest (No-Look-Ahead)")
+        st.caption("Apni Google Drive wali purani NIFTY candle CSV (timestamp, open, high, low, close, volume) upload karke V8.3 strategy da Win-Rate te Drawdown check karo.")
+        bt_file = st.file_uploader("Upload Candle CSV for Backtest", type=["csv"], key="bt_csv")
+        if bt_file is not None:
+            try:
+                bt_df = pd.read_csv(bt_file, low_memory=False)
+                stats, bt_out = run_candle_backtest(bt_df)
+                b1, b2, b3, b4 = st.columns(4)
+                b1.metric("Total Bars", stats["total_bars"])
+                b2.metric("Return (%)", f"{stats['total_return_pct']:+.2f}%")
+                b3.metric("Win Rate (%)", f"{stats['win_rate_pct']:.1f}%")
+                b4.metric("Max Drawdown", f"{stats['max_drawdown_pct']:.2f}%")
+                eq_fig = go.Figure(go.Scatter(x=bt_out["timestamp"], y=bt_out["equity"], name="Equity Curve"))
+                eq_fig.update_layout(title="No-Look-Ahead Strategy Equity Curve", height=320, margin=dict(l=10, r=10, t=35, b=10))
+                st.plotly_chart(eq_fig, use_container_width=True)
+            except Exception as e:
+                st.error(f"Backtest Error: {e}")
+
+    with tab5:
         st.subheader("CSV Backup & Restore")
-        uploaded = st.file_uploader("Upload Paper Trades CSV", type=["csv"])
+        uploaded = st.file_uploader("Upload Paper Trades CSV", type=["csv"], key="ledger_csv")
         if uploaded is not None:
             try:
                 df_up = pd.read_csv(uploaded)
@@ -1104,7 +1187,7 @@ def render_main_desk():
         st.download_button(
             label="⬇️ Download Paper Ledger CSV",
             data=csv_bytes,
-            file_name=f"v82_paper_trades_{now_ist().strftime('%Y%m%d')}.csv",
+            file_name=f"v83_paper_trades_{now_ist().strftime('%Y%m%d')}.csv",
             mime="text/csv",
             use_container_width=True
         )
