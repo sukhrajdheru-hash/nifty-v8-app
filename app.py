@@ -1,7 +1,7 @@
 # ==============================================================================
 # NIFTY INTRADAY TRADING SOFTWARE — V8.4 PERSONAL PRO (iPhone Edition)
 # Auto-Trendlines | Demand & Supply Zones | 15-Indicator Matrix + Supertrend/BB
-# NIFTY 50 + Custom NSE/BSE Scanner | Telegram Bot Alerts | 10s Fast Refresh
+# NIFTY 50 + Custom NSE/BSE Scanner | Telegram Bot Alerts (Secrets Ready)
 # Dual-Expiry | Bid-Ask Spread Guard | Auto Strike & SL/Target | Exact Brokerage
 # ==============================================================================
 from __future__ import annotations
@@ -201,7 +201,6 @@ def resolve_nearest_nifty_future() -> dict:
 
 
 def scan_nse_bse_stocks(client: UpstoxReadOnlyClient, custom_symbols_text: str = "") -> dict:
-    """Single bulk API call (<=500 keys) for NIFTY 50 + custom NSE/BSE symbols."""
     master = load_upstox_instrument_master()
     eq = master[master["segment"].isin(["NSE_EQ", "BSE_EQ"])].copy()
     eq["sym_upper"] = eq["trading_symbol"].astype(str).str.upper().str.strip()
@@ -214,7 +213,6 @@ def scan_nse_bse_stocks(client: UpstoxReadOnlyClient, custom_symbols_text: str =
     found_syms = set(nse_sub["sym_upper"])
     missing_syms = wanted - found_syms
 
-    # Also check BSE_EQ for any custom symbol not matched on NSE
     if missing_syms:
         bse_sub = eq[(eq["segment"] == "BSE_EQ") & (eq["sym_upper"].isin(missing_syms))].drop_duplicates("sym_upper")
         sub = pd.concat([nse_sub, bse_sub], ignore_index=True)
@@ -376,7 +374,7 @@ def compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3
     lower = lower_basic.to_numpy(dtype=float).copy()
     close = df["close"].to_numpy(dtype=float)
     st_val = np.full(n, np.nan)
-    st_dir = np.ones(n, dtype=int)  # 1 = Bullish, -1 = Bearish
+    st_dir = np.ones(n, dtype=int)
 
     for i in range(1, n):
         if np.isnan(upper[i]) or np.isnan(lower[i]):
@@ -401,35 +399,29 @@ def compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3
 
 def add_indicators_v84(df: pd.DataFrame) -> pd.DataFrame:
     x = df.copy()
-    # 1-4: Moving Averages
     x["ema_9"] = x["close"].ewm(span=9, adjust=False).mean()
     x["ema_21"] = x["close"].ewm(span=21, adjust=False).mean()
     x["ema_50"] = x["close"].ewm(span=50, adjust=False).mean()
     x["sma_20"] = x["close"].rolling(20, min_periods=20).mean()
 
-    # 5-6: Bollinger Bands (20, 2)
     bb_std = x["close"].rolling(20, min_periods=20).std()
     x["bb_upper"] = x["sma_20"] + 2.0 * bb_std
     x["bb_lower"] = x["sma_20"] - 2.0 * bb_std
 
-    # 7: Daily-Reset IST VWAP
     ist_dates = x["timestamp"].dt.tz_convert(IST).dt.date
     typical = (x["high"] + x["low"] + x["close"]) / 3.0
     x["vwap"] = (typical * x["volume"]).groupby(ist_dates).cumsum() / x["volume"].groupby(ist_dates).cumsum().replace(0, np.nan)
 
-    # 8: RSI-14
     delta = x["close"].diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
     x["rsi_14"] = 100.0 - (100.0 / (1.0 + (gain / loss.replace(0, np.nan))))
 
-    # 9-10: MACD (12, 26, 9)
     fast = x["close"].ewm(span=12, adjust=False).mean()
     slow = x["close"].ewm(span=26, adjust=False).mean()
     x["macd"] = fast - slow
     x["macd_signal"] = x["macd"].ewm(span=9, adjust=False).mean()
 
-    # 11-12: ATR-14 & ADX-14
     prev_c = x["close"].shift(1)
     tr = pd.concat([x["high"] - x["low"], (x["high"] - prev_c).abs(), (x["low"] - prev_c).abs()], axis=1).max(axis=1)
     atr = tr.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
@@ -443,27 +435,22 @@ def add_indicators_v84(df: pd.DataFrame) -> pd.DataFrame:
     dx = 100.0 * (p_di - m_di).abs() / (p_di + m_di).replace(0, np.nan)
     x["adx_14"] = dx.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
 
-    # 13: Supertrend (10, 3)
     x["supertrend"], x["st_dir"] = compute_supertrend(x, 10, 3.0)
 
-    # 14: Stochastic %K (14)
     low14 = x["low"].rolling(14, min_periods=14).min()
     high14 = x["high"].rolling(14, min_periods=14).max()
     x["stoch_k"] = 100.0 * ((x["close"] - low14) / (high14 - low14).replace(0, np.nan))
 
-    # 15: CCI (20)
     tp_sma = typical.rolling(20, min_periods=20).mean()
     mad = typical.rolling(20, min_periods=20).apply(lambda s: np.abs(s - s.mean()).mean(), raw=True)
     x["cci_20"] = (typical - tp_sma) / (0.015 * mad.replace(0, np.nan))
 
-    # Volume Ratio
     x["avg_volume_3_prev"] = x["volume"].shift(1).rolling(3, min_periods=3).mean()
     x["volume_ratio"] = x["volume"] / x["avg_volume_3_prev"].replace(0, np.nan)
     return x
 
 
 def detect_zones_and_trendlines(df_plot: pd.DataFrame) -> dict:
-    """Computes Demand/Supply Zones & Auto-Trendlines from recent swing pivots."""
     if len(df_plot) < 15:
         return {}
     x = df_plot.reset_index(drop=True)
@@ -472,21 +459,18 @@ def detect_zones_and_trendlines(df_plot: pd.DataFrame) -> dict:
     op = x["open"].to_numpy()
     cl = x["close"].to_numpy()
 
-    # Supply Zone around highest recent swing peak
     s_idx = int(np.argmax(hi))
     supply_top = float(hi[s_idx])
     supply_bot = float(min(op[s_idx], cl[s_idx]))
     if supply_top - supply_bot < 5.0:
         supply_bot = supply_top - 12.0
 
-    # Demand Zone around lowest recent swing trough
     d_idx = int(np.argmin(lo))
     demand_bot = float(lo[d_idx])
     demand_top = float(max(op[d_idx], cl[d_idx]))
     if demand_top - demand_bot < 5.0:
         demand_top = demand_bot + 12.0
 
-    # Auto-Trendlines from swing highs and swing lows
     swing_highs = [i for i in range(2, len(x) - 2) if hi[i] >= max(hi[i-2:i+3])]
     swing_lows = [i for i in range(2, len(x) - 2) if lo[i] <= min(lo[i-2:i+3])]
 
@@ -1062,7 +1046,6 @@ def fetch_and_update_market_data(
     oi_vote = compute_3x3_oi_vote(chain_cur, spot_ltp, prev_chain=st.session_state.get("prev_chain"))
     st.session_state["prev_chain"] = chain_cur.copy()
 
-    # Scan NIFTY 50 + Custom NSE/BSE stocks in 1 bulk call
     try:
         scanner_data = scan_nse_bse_stocks(client, custom_stocks)
     except Exception:
@@ -1080,7 +1063,6 @@ def fetch_and_update_market_data(
     elif signal["decision"] == "WATCH_PUT":
         auto_pick = auto_pick_strike_v84(chain_cur, spot_ltp, "PE", exp_cur["expiry"], exp_cur["lot_size"], risk_budget, max_spread_pct)
 
-    # Send Telegram Alert on New Actionable Signal (Deduplicated)
     if auto_pick is not None and tg_token and tg_chat:
         sig_key = f"{signal['decision']}_{int(auto_pick['strike'])}_{now_ist().strftime('%Y%m%d_%H')}"
         if st.session_state.get("last_tg_key") != sig_key:
@@ -1139,7 +1121,7 @@ with st.sidebar:
     refresh_sec = st.selectbox("Refresh Speed (Seconds)", [10, 15, 30, 60], index=1)
 
     st.divider()
-        st.subheader("📲 Telegram Phone Alerts")
+    st.subheader("📲 Telegram Phone Alerts")
     saved_tg_token, saved_tg_chat = "", ""
     try:
         saved_tg_token = str(st.secrets.get("telegram_bot_token", "")).strip()
@@ -1153,6 +1135,7 @@ with st.sidebar:
     else:
         tg_token = st.text_input("Telegram Bot Token", type="password")
         tg_chat = st.text_input("Telegram Chat ID")
+
     if st.button("🔔 Send Test Telegram Alert", use_container_width=True):
         ok, status = send_telegram_alert(tg_token, tg_chat, "✅ *NIFTY V8.4 Personal Pro*: Telegram Alerts Connected!")
         if ok:
@@ -1253,7 +1236,6 @@ def render_main_desk():
             else:
                 st.warning(f"⏸️ **STATUS:** `{sig['decision']}` — **{sig['reason']}**")
 
-            # Top KPIs
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("NIFTY Spot", f"{md['spot_ltp']:.2f}")
             c2.metric("NIFTY 50 Breadth", f"{scan['advances']}G / {scan['declines']}R", scan["breadth_bias"])
@@ -1267,7 +1249,6 @@ def render_main_desk():
             if fut_last is not None:
                 c8.metric("Futures OI (5m)", f"{fut_last['futures_oi']:,.0f}", f"{fut_last['futures_oi_change']:+,.0f}")
 
-            # Chart Overlay Controls
             ov1, ov2, ov3 = st.columns(3)
             show_zones = ov1.checkbox("Demand/Supply & Trendlines", value=True)
             show_st = ov2.checkbox("Supertrend (10,3)", value=True)
