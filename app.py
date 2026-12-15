@@ -529,16 +529,30 @@ except ImportError:
             "diff_from_vwap": diff_pts,
             "source": source,
         }
-from upstox_oauth_ws import (
-    ReadOnlyUpstox,
-    UpstoxWebSocketV3Manager,
-    build_oauth_login_url,
-    compute_upstox_token_expiry,
-    exchange_oauth_code_for_token,
-    validate_oauth_state,
-    send_telegram_alert,
-    token_remaining_minutes,
-)
+try:
+    from upstox_oauth_ws import (
+        ReadOnlyUpstox,
+        UpstoxWebSocketV3Manager,
+        build_oauth_login_url,
+        compute_upstox_token_expiry,
+        exchange_oauth_code_for_token,
+        validate_oauth_state,
+        send_telegram_alert,
+        token_remaining_minutes,
+    )
+except ImportError:
+    from upstox_oauth_ws import (
+        ReadOnlyUpstox,
+        UpstoxWebSocketV3Manager,
+        build_oauth_login_url,
+        compute_upstox_token_expiry,
+        exchange_oauth_code_for_token,
+        send_telegram_alert,
+        token_remaining_minutes,
+    )
+    def validate_oauth_state(returned_state: str, expected_state: str) -> bool:
+        import hmac
+        return bool(returned_state and expected_state and hmac.compare_digest(str(returned_state), str(expected_state)))
 
 APP_VERSION = "9.4.1-PRO"
 IST = ZoneInfo("Asia/Kolkata")
@@ -895,7 +909,6 @@ def run_full_signal_evaluation(
         wanted_side = "CE" if sig["decision"] == "BUY CALL" else "PE"
         matching = [c for c in contracts if str(c.get("instrument_type")).upper() == wanted_side]
         lot_sz = int(matching[0].get("lot_size", 0)) if matching else 0
-        pick =     chain_df["lot_size"] = chain_df["instrument_key"].map(lambda k: int(_c_by_k.get(str(k), {}).get("lot_size") or 0))
         pick = candidate_picker(
             chain_df,
             spot_now,
