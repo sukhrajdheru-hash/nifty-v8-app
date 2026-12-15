@@ -28,13 +28,21 @@ from signal_core import (
     candidate_picker,
     compute_oi_confirmation,
     compute_orb_levels,
+    detect_all_candlestick_markers,
     detect_candlestick_patterns,
     finite,
     indicators,
+    merge_live_tick_into_candles,
     remove_incomplete_candle,
     resample_futures_oi,
     signal_engine,
 )
+
+try:
+    from tv_live_chart import render_upstox_tv_chart
+    HAS_TV_CHART = True
+except ImportError:
+    HAS_TV_CHART = False
 
 try:
     from signal_core import compute_live_futures_vwap
@@ -97,7 +105,7 @@ from upstox_oauth_ws import (
     token_remaining_minutes,
 )
 
-APP_VERSION = "9.2.0-PRO"
+APP_VERSION = "9.3.0-PRO"
 IST = ZoneInfo("Asia/Kolkata")
 DATA_DIR = Path("data")
 DATA_DIR.mkdir(exist_ok=True)
@@ -803,31 +811,63 @@ with tabs[0]:
         k7.metric("PDH / PDL", f"{prev_day['pdh']:.0f} / {prev_day['pdl']:.0f}" if prev_day else "N/A")
         k8.metric("15m ORB H/L", f"{orb['orb_high']:.0f} / {orb['orb_low']:.0f}" if orb else "N/A")
 
-        # Gap-Free Interactive Plotly Candlestick Chart
-        plot_df = df.tail(75).copy()
-        plot_df["ist"] = plot_df["timestamp"].dt.tz_convert(IST)
-        fig = go.Figure(data=[
-            go.Candlestick(x=plot_df["ist"], open=plot_df["open"], high=plot_df["high"], low=plot_df["low"], close=plot_df["close"], name="NIFTY 5m"),
-            go.Scatter(x=plot_df["ist"], y=plot_df["ema_9"], name="EMA 9", line=dict(width=1.3)),
-            go.Scatter(x=plot_df["ist"], y=plot_df["ema_21"], name="EMA 21", line=dict(width=1.3)),
-            go.Scatter(x=plot_df["ist"], y=plot_df["vwap"], name=f"VWAP ({last.vwap_source})", line=dict(width=2, dash="dot")),
-            go.Scatter(x=plot_df["ist"], y=plot_df["supertrend"], name="Supertrend (10,3)", line=dict(width=1.5, color="#ab47bc")),
-        ])
-        if prev_day:
-            fig.add_hline(y=prev_day["pdh"], line_dash="dashdot", line_color="#ff7043", annotation_text="PDH")
-            fig.add_hline(y=prev_day["pdl"], line_dash="dashdot", line_color="#29b6f6", annotation_text="PDL")
-        if orb:
-            fig.add_hline(y=orb["orb_high"], line_dash="dot", line_color="#ffa726", annotation_text="ORB High")
-            fig.add_hline(y=orb["orb_low"], line_dash="dot", line_color="#66bb6a", annotation_text="ORB Low")
+        # Unified Upstox / TradingView Lightweight Live Tick Chart (All Indicators + Candlestick Patterns)
+        tf_col1, tf_col2 = st.columns([1.4, 2.6])
+        chart_tf = tf_col1.radio("Chart Timeframe", ["5m", "15m"], index=0, horizontal=True, key="tv_chart_tf")
+        tf_col2.caption("Live Tick-by-Tick Candle + EMA 9/21/50 + Futures VWAP + Supertrend + BB + PDH/PDL/ORB/OI Walls + Candlestick Patterns")
 
-        fig.update_xaxes(
-            rangebreaks=[
-                dict(bounds=["sat", "mon"]),
-                dict(bounds=[15.5, 9.25], pattern="hour"),
-            ]
-        )
-        fig.update_layout(xaxis_rangeslider_visible=False, height=400, margin=dict(l=10, r=10, t=25, b=10))
-        st.plotly_chart(fig, use_container_width=True)
+        def _draw_live_tv_chart():
+            is_15m = (chart_tf == "15m")
+            intv_min = 15 if is_15m else 5
+            base_df = st.session_state.get("candles15") if is_15m else st.session_state.get("candles")
+            if base_df is None or base_df.empty:
+                base_df = df
+
+            # Pull latest millisecond WebSocket V3 tick (or fast quote) and merge into active forming candle
+            ws_latest = ws_mgr.get_latest_ticks()
+            ws_spot_node = ws_latest.get(underlying) or {}
+            tick_px = float(ws_spot_node.get("ltp") or st.session_state.get("live_spot_ltp") or base_df.iloc[-1]["close"])
+
+            live_df = merge_live_tick_into_candles(base_df, tick_px, interval_minutes=intv_min)
+            ind_live = indicators(live_df, futures_df=st.session_state.get("fut_5m"))
+            pat_markers = detect_all_candlestick_markers(ind_live)
+            pdc_val = prev_day.get("pdc") if prev_day else None
+
+            if HAS_TV_CHART:
+                render_upstox_tv_chart(
+                    ind_live,
+                    timeframe_label=str(intv_min),
+                    interval_minutes=intv_min,
+                    live_spot=tick_px,
+                    prev_close=pdc_val,
+                    markers=pat_markers,
+                    prev_day=prev_day,
+                    orb=orb,
+                    call_wall=oi_box.get("call_wall"),
+                    put_wall=oi_box.get("put_wall"),
+                    height=480,
+                )
+            else:
+                plot_df = ind_live.tail(75).copy()
+                plot_df["ist"] = plot_df["timestamp"].dt.tz_convert(IST)
+                fig = go.Figure(data=[
+                    go.Candlestick(x=plot_df["ist"], open=plot_df["open"], high=plot_df["high"], low=plot_df["low"], close=plot_df["close"], name=f"NIFTY {chart_tf}"),
+                    go.Scatter(x=plot_df["ist"], y=plot_df["ema_9"], name="EMA 9", line=dict(width=1.3)),
+                    go.Scatter(x=plot_df["ist"], y=plot_df["ema_21"], name="EMA 21", line=dict(width=1.3)),
+                    go.Scatter(x=plot_df["ist"], y=plot_df["vwap"], name="Futures VWAP", line=dict(width=2, dash="dot")),
+                    go.Scatter(x=plot_df["ist"], y=plot_df["supertrend"], name="Supertrend", line=dict(width=1.5, color="#00c853")),
+                ])
+                fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")])
+                fig.update_layout(xaxis_rangeslider_visible=False, height=420, margin=dict(l=10, r=10, t=25, b=10))
+                st.plotly_chart(fig, use_container_width=True)
+
+        if live_auto_stream and (consent and client) and hasattr(st, "fragment"):
+            @st.fragment(run_every=1)
+            def tv_chart_1s_fragment():
+                _draw_live_tv_chart()
+            tv_chart_1s_fragment()
+        else:
+            _draw_live_tv_chart()
 
         with st.expander("🏦 ATM Strike Writer & Buyer Matrix (Put/Call Writers & Buyers)", expanded=True):
             s_dom = sig.get("strike_dominance") or {}
