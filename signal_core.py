@@ -404,12 +404,16 @@ def signal_engine(
     When chain is provided (default live flow), integrates PCR, 3+3 ATM OI Buildup Vote,
     Futures OI buildup, and Call/Put OI wall proximity directly into the final BUY CALL / BUY PUT decision.
     """
-    if len(df5) < 60 or len(df15) < 60:
+    spot_prelim = float(pd.to_numeric(df5["close"], errors="coerce").dropna().iloc[-1]) if (df5 is not None and not df5.empty) else np.nan
+    oi_info = compute_oi_confirmation(chain, spot_prelim, prev_chain=prev_chain, fut_5m=fut_5m)
+
+    if len(df5) < 22 or len(df15) < 10:
         return {
             "decision": "NO TRADE",
             "quality": "INSUFFICIENT DATA",
             "score": 0,
-            "reasons": ["At least 60 completed candles required on both 5m and 15m timeframes."],
+            "reasons": [f"Warm-up in progress: 5m={len(df5)}/22, 15m={len(df15)}/10 completed candles."],
+            "oi": oi_info,
         }
 
     a = indicators(df5, futures_df=fut_5m)
@@ -418,8 +422,8 @@ def signal_engine(
     y = b.iloc[-1]
 
     required = [
-        x.ema_9, x.ema_21, x.ema_50, x.rsi_14, x.macd, x.macd_signal, x.atr_14, x.vwap, x.adx_14,
-        y.ema_9, y.ema_21, y.rsi_14, y.macd, y.macd_signal, y.vwap, y.adx_14,
+        x.ema_9, x.ema_21, x.rsi_14, x.macd, x.macd_signal, x.atr_14, x.vwap, x.adx_14,
+        y.ema_9, y.ema_21, y.macd, y.macd_signal, y.vwap, y.adx_14,
     ]
     if any(pd.isna(v) for v in required):
         return {
@@ -427,10 +431,10 @@ def signal_engine(
             "quality": "INDICATORS NOT READY",
             "score": 0,
             "reasons": ["Indicator warm-up or missing values."],
+            "oi": oi_info,
         }
 
     spot = float(x.close)
-    oi_info = compute_oi_confirmation(chain, spot, prev_chain=prev_chain, fut_5m=fut_5m)
     pat_5m = detect_candlestick_patterns(a)
     pat_15m = detect_candlestick_patterns(b)
 

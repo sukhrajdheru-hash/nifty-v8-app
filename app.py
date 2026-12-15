@@ -170,6 +170,42 @@ def fetch_previous_day_levels(client: ReadOnlyUpstox, underlying_key: str) -> di
         return None
 
 
+def fetch_combined_candles(client: ReadOnlyUpstox, instrument_key: str, interval: int, lookback_days: int = 7) -> pd.DataFrame:
+    """Fetches multi-day historical candles + today's intraday candles and merges them cleanly."""
+    enc = quote(instrument_key, safe="")
+    today = datetime.now(IST).date()
+    from_d = (today - timedelta(days=int(lookback_days))).isoformat()
+    frames = []
+    try:
+        hist_payload = client.get(f"/v3/historical-candle/{enc}/minutes/{int(interval)}/{today.isoformat()}/{from_d}")
+        frames.append(parse_candles(hist_payload))
+    except Exception:
+        pass
+    try:
+        intra_payload = client.get(f"/v3/historical-candle/intraday/{enc}/minutes/{int(interval)}")
+        frames.append(parse_candles(intra_payload))
+    except Exception:
+        pass
+    if not frames:
+        raise RuntimeError(f"No {interval}m candle data returned for {instrument_key}.")
+    merged = pd.concat(frames, ignore_index=True)
+    return remove_incomplete_candle(merged, int(interval))
+
+
+def resolve_option_expiries(client: ReadOnlyUpstox, underlying: str) -> tuple[list[str], list[dict]]:
+    """Fetches official option contracts and returns sorted YYYY-MM-DD expiry dates."""
+    contracts = client.get("/v2/option/contract", {"instrument_key": underlying}).get("data") or []
+    if not contracts:
+        raise RuntimeError("No option contracts returned by Upstox.")
+    cdf = pd.DataFrame(contracts)
+    cdf["exp_d"] = pd.to_datetime(cdf["expiry"], errors="coerce").dt.date
+    today = datetime.now(IST).date()
+    valid_dates = sorted(cdf.loc[cdf["exp_d"] >= today, "exp_d"].dropna().unique())
+    if not valid_dates:
+        raise RuntimeError("No active future NIFTY option expiries found.")
+    return [d.isoformat() for d in valid_dates], contracts
+
+
 def load_chain(client: ReadOnlyUpstox, underlying: str, expiry: str) -> pd.DataFrame:
     payload = client.get("/v2/option/chain", {"instrument_key": underlying, "expiry_date": str(expiry)})
     rows = []
@@ -334,7 +370,7 @@ with tabs[0]:
             )
 
     c_btn1, c_btn2 = st.columns([2, 1])
-    expiry_choice = c_btn2.selectbox("Option Expiry", ["current_week", "next_week", "current_month"], index=0)
+    expiry_choice = c_btn2.selectbox("Option Expiry", ["Current Expiry (Nearest)", "Next Expiry (2nd)", "Monthly / 3rd Expiry"], index=0)
 
     if c_btn1.button(
         "🔄 Fetch 5m/15m Candles + Futures OI + Option Chain & Evaluate Signal",
@@ -343,12 +379,9 @@ with tabs[0]:
         use_container_width=True,
     ):
         try:
-            with st.spinner("Fetching 5m & 15m candles, NIFTY Futures OI, PDH/PDL, and Option Chain..."):
-                enc = quote(underlying, safe="")
-                raw5 = parse_candles(client.get(f"/v3/historical-candle/intraday/{enc}/minutes/5"))
-                raw15 = parse_candles(client.get(f"/v3/historical-candle/intraday/{enc}/minutes/15"))
-                c5 = remove_incomplete_candle(raw5, 5)
-                c15 = remove_incomplete_candle(raw15, 15)
+            with st.spinner("Fetching multi-day 5m & 15m candles, NIFTY Futures OI, PDH/PDL, and Option Chain..."):
+                c5 = fetch_combined_candles(client, underlying, interval=5, lookback_days=7)
+                c15 = fetch_combined_candles(client, underlying, interval=15, lookback_days=10)
 
                 fut_meta = resolve_nearest_nifty_future()
                 fut_5m = pd.DataFrame()
@@ -361,8 +394,11 @@ with tabs[0]:
                         fut_5m = pd.DataFrame()
 
                 prev_day = fetch_previous_day_levels(client, underlying)
-                chain_df = load_chain(client, underlying, expiry_choice)
-                contracts = client.get("/v2/option/contract", {"instrument_key": underlying, "expiry_date": expiry_choice}).get("data", [])
+                exp_dates, all_contracts = resolve_option_expiries(client, underlying)
+                exp_idx = 0 if "Current" in expiry_choice else (1 if "Next" in expiry_choice else 2)
+                selected_expiry = exp_dates[min(exp_idx, len(exp_dates) - 1)]
+                contracts = [c for c in all_contracts if str(c.get("expiry", "")).startswith(selected_expiry)]
+                chain_df = load_chain(client, underlying, selected_expiry)
 
                 ind5 = indicators(c5, futures_df=fut_5m)
                 sig = signal_engine(
