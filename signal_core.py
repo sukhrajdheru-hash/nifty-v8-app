@@ -982,3 +982,142 @@ def compute_live_futures_vwap(
         "diff_from_vwap": diff_pts,
         "source": source,
     }
+
+
+def detect_all_candlestick_markers(df: pd.DataFrame) -> list[dict]:
+    """
+    Scans every candle in `df` and returns TradingView Lightweight Charts markers
+    for 10 high-conviction bullish & bearish candlestick confirmation patterns:
+    - Bullish: BULL ENGULF, HAMMER, MORNING STAR, PIERCING, IB BULL
+    - Bearish: BEAR ENGULF, SHOOT STAR, EVENING STAR, DARK CLOUD, IB BEAR
+    """
+    if df is None or len(df) < 3:
+        return []
+
+    x = df.reset_index(drop=True).copy()
+    ts = pd.to_datetime(x["timestamp"], utc=True, errors="coerce")
+    unix_ist = (ts.astype("int64") // 10**9) + 19800
+
+    op = pd.to_numeric(x["open"], errors="coerce").to_numpy(dtype=float)
+    hi = pd.to_numeric(x["high"], errors="coerce").to_numpy(dtype=float)
+    lo = pd.to_numeric(x["low"], errors="coerce").to_numpy(dtype=float)
+    cl = pd.to_numeric(x["close"], errors="coerce").to_numpy(dtype=float)
+
+    markers: list[dict] = []
+    for i in range(2, len(x)):
+        if not all(np.isfinite([op[i], hi[i], lo[i], cl[i], op[i-1], hi[i-1], lo[i-1], cl[i-1], op[i-2], cl[i-2]])):
+            continue
+
+        o0, h0, l0, c0 = op[i], hi[i], lo[i], cl[i]
+        o1, h1, l1, c1 = op[i - 1], hi[i - 1], lo[i - 1], cl[i - 1]
+        o2, h2, l2, c2 = op[i - 2], hi[i - 2], lo[i - 2], cl[i - 2]
+
+        b0 = abs(c0 - o0)
+        b1 = abs(c1 - o1)
+        b2 = abs(c2 - o2)
+        uw0 = h0 - max(o0, c0)
+        lw0 = min(o0, c0) - l0
+        rng0 = max(h0 - l0, 0.01)
+
+        bull_tag = None
+        bear_tag = None
+
+        # 1. Bullish / Bearish Engulfing
+        if c1 < o1 and c0 > o0 and o0 <= c1 and c0 >= o1 and b0 > b1 * 1.05:
+            bull_tag = "BULL ENGULF"
+        elif c1 > o1 and c0 < o0 and o0 >= c1 and c0 <= o1 and b0 > b1 * 1.05:
+            bear_tag = "BEAR ENGULF"
+
+        # 2. Morning Star / Evening Star (3-candle institutional reversal)
+        if bull_tag is None and c2 < o2 and b2 > rng0 * 0.4 and b1 < b2 * 0.45 and c0 > o0 and c0 > (o2 + c2) / 2.0:
+            bull_tag = "MORNING STAR"
+        elif bear_tag is None and c2 > o2 and b2 > rng0 * 0.4 and b1 < b2 * 0.45 and c0 < o0 and c0 < (o2 + c2) / 2.0:
+            bear_tag = "EVENING STAR"
+
+        # 3. Hammer / Shooting Star
+        if bull_tag is None and b0 > 0 and lw0 >= 2.0 * b0 and uw0 <= 0.35 * b0 and (c0 - l0) / rng0 >= 0.65:
+            bull_tag = "HAMMER"
+        elif bear_tag is None and b0 > 0 and uw0 >= 2.0 * b0 and lw0 <= 0.35 * b0 and (h0 - c0) / rng0 >= 0.65:
+            bear_tag = "SHOOT STAR"
+
+        # 4. Piercing Line / Dark Cloud Cover
+        if bull_tag is None and c1 < o1 and c0 > o0 and o0 < l1 and c0 > (o1 + c1) / 2.0 and c0 < o1:
+            bull_tag = "PIERCING"
+        elif bear_tag is None and c1 > o1 and c0 < o0 and o0 > h1 and c0 < (o1 + c1) / 2.0 and c0 > o1:
+            bear_tag = "DARK CLOUD"
+
+        # 5. Inside Bar Breakout
+        if bull_tag is None and bear_tag is None and h1 <= h2 and l1 >= l2:
+            if c0 > h1:
+                bull_tag = "IB BULL"
+            elif c0 < l1:
+                bear_tag = "IB BEAR"
+
+        t_val = int(unix_ist.iloc[i])
+        if bull_tag:
+            markers.append({
+                "time": t_val,
+                "position": "belowBar",
+                "color": "#089981",
+                "shape": "arrowUp",
+                "text": bull_tag,
+            })
+        elif bear_tag:
+            markers.append({
+                "time": t_val,
+                "position": "aboveBar",
+                "color": "#f23645",
+                "shape": "arrowDown",
+                "text": bear_tag,
+            })
+
+    return markers
+
+
+def merge_live_tick_into_candles(
+    df: pd.DataFrame,
+    live_ltp: Optional[float],
+    interval_minutes: int = 5,
+    now_utc: Optional[pd.Timestamp] = None,
+) -> pd.DataFrame:
+    """
+    Updates the currently forming live candle tick-by-tick using the latest WebSocket / quote LTP.
+    If the live tick belongs to the current active interval bucket, updates its high, low, and close;
+    if a new interval bucket has begun, appends a new live candle so the chart ticks smoothly in real time.
+    """
+    if df is None or df.empty or live_ltp is None or not finite(live_ltp) or float(live_ltp) <= 0:
+        return df
+
+    px = float(live_ltp)
+    x = df.copy()
+    x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="coerce")
+    x = x.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+    if x.empty:
+        return x
+
+    ref_utc = now_utc if now_utc is not None else pd.Timestamp.now(tz="UTC")
+    # Only merge live tick during NSE market hours (09:15 - 15:30 IST)
+    ref_ist = ref_utc.tz_convert(IST)
+    if ref_ist.weekday() >= 5 or not (dt_time(9, 15) <= ref_ist.time() <= dt_time(15, 30)):
+        return x
+
+    bucket_start = ref_utc.floor(f"{int(interval_minutes)}min")
+    last_ts = x.iloc[-1]["timestamp"]
+
+    if last_ts == bucket_start:
+        idx = len(x) - 1
+        x.at[idx, "high"] = max(float(x.at[idx, "high"]), px)
+        x.at[idx, "low"] = min(float(x.at[idx, "low"]), px)
+        x.at[idx, "close"] = px
+    elif bucket_start > last_ts:
+        new_row = {col: x.iloc[-1][col] for col in x.columns}
+        new_row["timestamp"] = bucket_start
+        new_row["open"] = px
+        new_row["high"] = px
+        new_row["low"] = px
+        new_row["close"] = px
+        if "volume" in new_row:
+            new_row["volume"] = 0.0
+        x = pd.concat([x, pd.DataFrame([new_row])], ignore_index=True)
+
+    return x
