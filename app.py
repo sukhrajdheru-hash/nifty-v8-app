@@ -24,25 +24,459 @@ import streamlit as st
 from db_store import PersistentStore
 from integration_tests_v90 import run_upstox_integration_suite
 from replay_engine import replay_bid_ask_trades, walk_forward_report
+import json as _json_tv
+import streamlit.components.v1 as components
+
 from signal_core import (
     candidate_picker,
     compute_oi_confirmation,
     compute_orb_levels,
-    detect_all_candlestick_markers,
     detect_candlestick_patterns,
     finite,
     indicators,
-    merge_live_tick_into_candles,
     remove_incomplete_candle,
     resample_futures_oi,
     signal_engine,
 )
 
 try:
+    from signal_core import detect_all_candlestick_markers, merge_live_tick_into_candles
+except ImportError:
+    def detect_all_candlestick_markers(df: pd.DataFrame) -> list[dict]:
+        """
+        Scans every candle in `df` and returns TradingView Lightweight Charts markers
+        for 10 high-conviction bullish & bearish candlestick confirmation patterns:
+        - Bullish: BULL ENGULF, HAMMER, MORNING STAR, PIERCING, IB BULL
+        - Bearish: BEAR ENGULF, SHOOT STAR, EVENING STAR, DARK CLOUD, IB BEAR
+        """
+        if df is None or len(df) < 3:
+            return []
+
+        x = df.reset_index(drop=True).copy()
+        ts = pd.to_datetime(x["timestamp"], utc=True, errors="coerce")
+        unix_ist = (ts.astype("int64") // 10**9) + 19800
+
+        op = pd.to_numeric(x["open"], errors="coerce").to_numpy(dtype=float)
+        hi = pd.to_numeric(x["high"], errors="coerce").to_numpy(dtype=float)
+        lo = pd.to_numeric(x["low"], errors="coerce").to_numpy(dtype=float)
+        cl = pd.to_numeric(x["close"], errors="coerce").to_numpy(dtype=float)
+
+        markers: list[dict] = []
+        for i in range(2, len(x)):
+            if not all(np.isfinite([op[i], hi[i], lo[i], cl[i], op[i-1], hi[i-1], lo[i-1], cl[i-1], op[i-2], cl[i-2]])):
+                continue
+
+            o0, h0, l0, c0 = op[i], hi[i], lo[i], cl[i]
+            o1, h1, l1, c1 = op[i - 1], hi[i - 1], lo[i - 1], cl[i - 1]
+            o2, h2, l2, c2 = op[i - 2], hi[i - 2], lo[i - 2], cl[i - 2]
+
+            b0 = abs(c0 - o0)
+            b1 = abs(c1 - o1)
+            b2 = abs(c2 - o2)
+            uw0 = h0 - max(o0, c0)
+            lw0 = min(o0, c0) - l0
+            rng0 = max(h0 - l0, 0.01)
+
+            bull_tag = None
+            bear_tag = None
+
+            # 1. Bullish / Bearish Engulfing
+            if c1 < o1 and c0 > o0 and o0 <= c1 and c0 >= o1 and b0 > b1 * 1.05:
+                bull_tag = "BULL ENGULF"
+            elif c1 > o1 and c0 < o0 and o0 >= c1 and c0 <= o1 and b0 > b1 * 1.05:
+                bear_tag = "BEAR ENGULF"
+
+            # 2. Morning Star / Evening Star (3-candle institutional reversal)
+            if bull_tag is None and c2 < o2 and b2 > rng0 * 0.4 and b1 < b2 * 0.45 and c0 > o0 and c0 > (o2 + c2) / 2.0:
+                bull_tag = "MORNING STAR"
+            elif bear_tag is None and c2 > o2 and b2 > rng0 * 0.4 and b1 < b2 * 0.45 and c0 < o0 and c0 < (o2 + c2) / 2.0:
+                bear_tag = "EVENING STAR"
+
+            # 3. Hammer / Shooting Star
+            if bull_tag is None and b0 > 0 and lw0 >= 2.0 * b0 and uw0 <= 0.35 * b0 and (c0 - l0) / rng0 >= 0.65:
+                bull_tag = "HAMMER"
+            elif bear_tag is None and b0 > 0 and uw0 >= 2.0 * b0 and lw0 <= 0.35 * b0 and (h0 - c0) / rng0 >= 0.65:
+                bear_tag = "SHOOT STAR"
+
+            # 4. Piercing Line / Dark Cloud Cover
+            if bull_tag is None and c1 < o1 and c0 > o0 and o0 < l1 and c0 > (o1 + c1) / 2.0 and c0 < o1:
+                bull_tag = "PIERCING"
+            elif bear_tag is None and c1 > o1 and c0 < o0 and o0 > h1 and c0 < (o1 + c1) / 2.0 and c0 > o1:
+                bear_tag = "DARK CLOUD"
+
+            # 5. Inside Bar Breakout
+            if bull_tag is None and bear_tag is None and h1 <= h2 and l1 >= l2:
+                if c0 > h1:
+                    bull_tag = "IB BULL"
+                elif c0 < l1:
+                    bear_tag = "IB BEAR"
+
+            t_val = int(unix_ist.iloc[i])
+            if bull_tag:
+                markers.append({
+                    "time": t_val,
+                    "position": "belowBar",
+                    "color": "#089981",
+                    "shape": "arrowUp",
+                    "text": bull_tag,
+                })
+            elif bear_tag:
+                markers.append({
+                    "time": t_val,
+                    "position": "aboveBar",
+                    "color": "#f23645",
+                    "shape": "arrowDown",
+                    "text": bear_tag,
+                })
+
+        return markers
+
+
+    def merge_live_tick_into_candles(
+        df: pd.DataFrame,
+        live_ltp: Optional[float],
+        interval_minutes: int = 5,
+        now_utc: Optional[pd.Timestamp] = None,
+    ) -> pd.DataFrame:
+        """
+        Updates the currently forming live candle tick-by-tick using the latest WebSocket / quote LTP.
+        If the live tick belongs to the current active interval bucket, updates its high, low, and close;
+        if a new interval bucket has begun, appends a new live candle so the chart ticks smoothly in real time.
+        """
+        if df is None or df.empty or live_ltp is None or not finite(live_ltp) or float(live_ltp) <= 0:
+            return df
+
+        px = float(live_ltp)
+        x = df.copy()
+        x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="coerce")
+        x = x.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+        if x.empty:
+            return x
+
+        ref_utc = now_utc if now_utc is not None else pd.Timestamp.now(tz="UTC")
+        # Only merge live tick during NSE market hours (09:15 - 15:30 IST)
+        ref_ist = ref_utc.tz_convert(IST)
+        if ref_ist.weekday() >= 5 or not (dt_time(9, 15) <= ref_ist.time() <= dt_time(15, 30)):
+            return x
+
+        bucket_start = ref_utc.floor(f"{int(interval_minutes)}min")
+        last_ts = x.iloc[-1]["timestamp"]
+
+        if last_ts == bucket_start:
+            idx = len(x) - 1
+            x.at[idx, "high"] = max(float(x.at[idx, "high"]), px)
+            x.at[idx, "low"] = min(float(x.at[idx, "low"]), px)
+            x.at[idx, "close"] = px
+        elif bucket_start > last_ts:
+            new_row = {col: x.iloc[-1][col] for col in x.columns}
+            new_row["timestamp"] = bucket_start
+            new_row["open"] = px
+            new_row["high"] = px
+            new_row["low"] = px
+            new_row["close"] = px
+            if "volume" in new_row:
+                new_row["volume"] = 0.0
+            x = pd.concat([x, pd.DataFrame([new_row])], ignore_index=True)
+
+        return x
+
+try:
     from tv_live_chart import render_upstox_tv_chart
     HAS_TV_CHART = True
 except ImportError:
-    HAS_TV_CHART = False
+    def _clean_series(df: pd.DataFrame, col: str, time_col: str = "unix_ist") -> list[dict]:
+        if col not in df.columns:
+            return []
+        sub = df[[time_col, col]].dropna()
+        out = []
+        for t, v in zip(sub[time_col], sub[col]):
+            fv = float(v)
+            if np.isfinite(fv):
+                out.append({"time": int(t), "value": round(fv, 2)})
+        return out
+
+
+    def render_upstox_tv_chart(
+        df: pd.DataFrame,
+        timeframe_label: str = "5",
+        interval_minutes: int = 5,
+        live_spot: Optional[float] = None,
+        prev_close: Optional[float] = None,
+        markers: Optional[list[dict]] = None,
+        prev_day: Optional[dict] = None,
+        orb: Optional[dict] = None,
+        call_wall: Optional[float] = None,
+        put_wall: Optional[float] = None,
+        height: int = 470,
+    ):
+        """Renders TradingView Lightweight Chart with Upstox UI layout, all indicators, and pattern markers."""
+        if df is None or df.empty:
+            return
+
+        x = df.tail(110).copy().reset_index(drop=True)
+        ts = pd.to_datetime(x["timestamp"], utc=True, errors="coerce")
+        # Shift timestamps by +5:30 IST offset so TradingView Lightweight Charts displays exact IST axis labels
+        x["unix_ist"] = (ts.astype("int64") // 10**9) + 19800
+        x = x.dropna(subset=["unix_ist", "open", "high", "low", "close"]).drop_duplicates("unix_ist", keep="last")
+
+        candles_json = []
+        st_bull_json = []
+        st_bear_json = []
+
+        for _, r in x.iterrows():
+            t_sec = int(r["unix_ist"])
+            o, h, l, c = round(float(r["open"]), 2), round(float(r["high"]), 2), round(float(r["low"]), 2), round(float(r["close"]), 2)
+            candles_json.append({"time": t_sec, "open": o, "high": h, "low": l, "close": c})
+
+            if "supertrend" in x.columns and pd.notna(r.get("supertrend")) and np.isfinite(float(r["supertrend"])):
+                sv = round(float(r["supertrend"]), 2)
+                sdir = int(r.get("st_dir") or 1)
+                if sdir == 1:
+                    st_bull_json.append({"time": t_sec, "value": sv})
+                else:
+                    st_bear_json.append({"time": t_sec, "value": sv})
+
+        ema9_json = _clean_series(x, "ema_9")
+        ema21_json = _clean_series(x, "ema_21")
+        ema50_json = _clean_series(x, "ema_50")
+        vwap_json = _clean_series(x, "vwap")
+        bb_up_json = _clean_series(x, "bb_upper")
+        bb_lo_json = _clean_series(x, "bb_lower")
+
+        # Filter markers to visible time range
+        min_t = int(x["unix_ist"].min()) if not x.empty else 0
+        vis_markers = [m for m in (markers or []) if int(m.get("time", 0)) >= min_t]
+
+        last_row = x.iloc[-1]
+        cur_price = float(live_spot) if (live_spot is not None and np.isfinite(float(live_spot)) and float(live_spot) > 0) else float(last_row["close"])
+        ref_pc = float(prev_close) if (prev_close is not None and np.isfinite(float(prev_close)) and float(prev_close) > 0) else float(x.iloc[0]["open"])
+        net_chg = round(cur_price - ref_pc, 2)
+        pct_chg = round((net_chg / ref_pc) * 100.0, 2) if ref_pc > 0 else 0.0
+        sign_str = "+" if net_chg >= 0 else ""
+        hdr_color = "#089981" if net_chg >= 0 else "#f23645"
+
+        # Latest indicator readout for top legend
+        rsi_val = f"{float(last_row['rsi_14']):.1f}" if ("rsi_14" in last_row and pd.notna(last_row["rsi_14"])) else "N/A"
+        adx_val = f"{float(last_row['adx_14']):.1f}" if ("adx_14" in last_row and pd.notna(last_row["adx_14"])) else "N/A"
+        vwap_val = f"{float(last_row['vwap']):.1f}" if ("vwap" in last_row and pd.notna(last_row["vwap"])) else "N/A"
+        latest_pat = vis_markers[-1]["text"] if vis_markers else "SCANNING"
+
+        price_lines = []
+        if prev_day:
+            if prev_day.get("pdh"):
+                price_lines.append({"price": float(prev_day["pdh"]), "color": "#ff6d00", "style": 2, "title": "PDH"})
+            if prev_day.get("pdl"):
+                price_lines.append({"price": float(prev_day["pdl"]), "color": "#0288d1", "style": 2, "title": "PDL"})
+        if orb:
+            if orb.get("orb_high"):
+                price_lines.append({"price": float(orb["orb_high"]), "color": "#f57c00", "style": 1, "title": "ORB H"})
+            if orb.get("orb_low"):
+                price_lines.append({"price": float(orb["orb_low"]), "color": "#2e7d32", "style": 1, "title": "ORB L"})
+        if call_wall is not None and np.isfinite(float(call_wall)):
+            price_lines.append({"price": float(call_wall), "color": "#d32f2f", "style": 3, "title": "CALL WALL"})
+        if put_wall is not None and np.isfinite(float(put_wall)):
+            price_lines.append({"price": float(put_wall), "color": "#00796b", "style": 3, "title": "PUT WALL"})
+
+        payload_json = json.dumps({
+            "candles": candles_json,
+            "ema9": ema9_json,
+            "ema21": ema21_json,
+            "ema50": ema50_json,
+            "vwap": vwap_json,
+            "st_bull": st_bull_json,
+            "st_bear": st_bear_json,
+            "bb_up": bb_up_json,
+            "bb_lo": bb_lo_json,
+            "markers": vis_markers,
+            "price_lines": price_lines,
+            "interval_sec": int(interval_minutes) * 60,
+        })
+
+        html_code = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta charset="utf-8" />
+          <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+          <style>
+            * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+            body {{ background: #ffffff; color: #131722; overflow: hidden; }}
+            .tv-wrap {{ position: relative; width: 100%; height: {height}px; border: 1px solid #e0e3eb; border-radius: 8px; background: #ffffff; }}
+            .tv-toolbar {{
+              display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+              padding: 6px 10px; border-bottom: 1px solid #f0f3fa; background: #ffffff; gap: 6px;
+            }}
+            .tv-title-row {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+            .tv-sym {{ font-weight: 700; font-size: 14px; color: #131722; }}
+            .live-dot {{
+              width: 9px; height: 9px; border-radius: 50%; background: #089981;
+              box-shadow: 0 0 0 3px rgba(8, 153, 129, 0.22); animation: pulse 1.4s infinite;
+            }}
+            @keyframes pulse {{ 0% {{ opacity: 1; }} 50% {{ opacity: 0.45; }} 100% {{ opacity: 1; }} }}
+            .tv-price {{ font-weight: 700; font-size: 13.5px; color: {hdr_color}; }}
+            .tv-ind-strip {{ font-size: 11px; color: #5d606b; padding: 3px 10px; background: #f8f9fd; border-bottom: 1px solid #f0f3fa; display: flex; flex-wrap: wrap; gap: 10px; }}
+            .pill-group {{ display: flex; flex-wrap: wrap; gap: 4px; }}
+            .pill {{
+              border: 1px solid #d1d4dc; background: #f8f9fd; color: #131722;
+              font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 4px; cursor: pointer;
+            }}
+            .pill.active {{ background: #2962ff; color: #ffffff; border-color: #2962ff; }}
+            #chart-box {{ width: 100%; height: {height - 66}px; position: relative; }}
+            .countdown-badge {{
+              position: absolute; right: 6px; bottom: 28px; z-index: 20;
+              background: {hdr_color}; color: #fff; font-size: 11px; font-weight: 700;
+              padding: 2px 6px; border-radius: 4px; pointer-events: none;
+              box-shadow: 0 1px 4px rgba(0,0,0,0.18);
+            }}
+          </style>
+        </head>
+        <body>
+          <div class="tv-wrap">
+            <div class="tv-toolbar">
+              <div class="tv-title-row">
+                <span class="tv-sym">Nifty 50 · {timeframe_label}m · NSE</span>
+                <span class="live-dot"></span>
+                <span class="tv-price">{cur_price:,.2f} {sign_str}{net_chg:.2f} ({sign_str}{pct_chg:.2f}%)</span>
+              </div>
+              <div class="pill-group">
+                <button class="pill active" id="btn-ema" onclick="toggleLayer('ema')">EMA 9/21/50</button>
+                <button class="pill active" id="btn-vwap" onclick="toggleLayer('vwap')">VWAP</button>
+                <button class="pill active" id="btn-st" onclick="toggleLayer('st')">Supertrend</button>
+                <button class="pill active" id="btn-bb" onclick="toggleLayer('bb')">BB</button>
+                <button class="pill active" id="btn-pat" onclick="toggleLayer('pat')">Patterns</button>
+              </div>
+            </div>
+            <div class="tv-ind-strip">
+              <span><b style="color:#2962ff">EMA9</b> / <b style="color:#ff6d00">21</b> / <b style="color:#9c27b0">50</b></span>
+              <span><b style="color:#e91e63">VWAP:</b> {vwap_val}</span>
+              <span><b>RSI(14):</b> {rsi_val}</span>
+              <span><b>ADX(14):</b> {adx_val}</span>
+              <span><b style="color:#089981">Last Pattern:</b> {latest_pat}</span>
+            </div>
+            <div id="chart-box">
+              <div class="countdown-badge" id="cd-badge">00:00</div>
+            </div>
+          </div>
+
+          <script>
+            const DATA = {payload_json};
+            const box = document.getElementById('chart-box');
+            const chart = LightweightCharts.createChart(box, {{
+              width: box.clientWidth,
+              height: box.clientHeight,
+              layout: {{
+                background: {{ type: 'solid', color: '#ffffff' }},
+                textColor: '#131722',
+                fontSize: 11,
+              }},
+              grid: {{
+                vertLines: {{ color: '#f0f3fa' }},
+                horzLines: {{ color: '#f0f3fa' }},
+              }},
+              crosshair: {{
+                mode: LightweightCharts.CrosshairMode.Normal,
+              }},
+              rightPriceScale: {{
+                borderColor: '#e0e3eb',
+                autoScale: true,
+              }},
+              timeScale: {{
+                borderColor: '#e0e3eb',
+                timeVisible: true,
+                secondsVisible: false,
+                rightOffset: 6,
+                barSpacing: 8,
+              }},
+            }});
+
+            const candleSeries = chart.addCandlestickSeries({{
+              upColor: '#089981',
+              downColor: '#f23645',
+              borderVisible: false,
+              wickUpColor: '#089981',
+              wickDownColor: '#f23645',
+            }});
+            candleSeries.setData(DATA.candles);
+            candleSeries.setMarkers(DATA.markers);
+
+            // Key Levels (PDH, PDL, ORB, Call/Put OI Walls)
+            DATA.price_lines.forEach(pl => {{
+              candleSeries.createPriceLine({{
+                price: pl.price,
+                color: pl.color,
+                lineWidth: 1,
+                lineStyle: pl.style,
+                axisLabelVisible: true,
+                title: pl.title,
+              }});
+            }});
+
+            const ema9 = chart.addLineSeries({{ color: '#2962ff', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false }});
+            ema9.setData(DATA.ema9);
+
+            const ema21 = chart.addLineSeries({{ color: '#ff6d00', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false }});
+            ema21.setData(DATA.ema21);
+
+            const ema50 = chart.addLineSeries({{ color: '#9c27b0', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+            ema50.setData(DATA.ema50);
+
+            const vwapLine = chart.addLineSeries({{ color: '#e91e63', lineWidth: 2, lineStyle: 2, priceLineVisible: false, lastValueVisible: true, title: 'VWAP' }});
+            vwapLine.setData(DATA.vwap);
+
+            const stBull = chart.addLineSeries({{ color: '#00c853', lineWidth: 2, priceLineVisible: false, lastValueVisible: false }});
+            stBull.setData(DATA.st_bull);
+
+            const stBear = chart.addLineSeries({{ color: '#ff1744', lineWidth: 2, priceLineVisible: false, lastValueVisible: false }});
+            stBear.setData(DATA.st_bear);
+
+            const bbUp = chart.addLineSeries({{ color: 'rgba(41, 98, 255, 0.38)', lineWidth: 1, lineStyle: 1, priceLineVisible: false, lastValueVisible: false }});
+            bbUp.setData(DATA.bb_up);
+
+            const bbLo = chart.addLineSeries({{ color: 'rgba(41, 98, 255, 0.38)', lineWidth: 1, lineStyle: 1, priceLineVisible: false, lastValueVisible: false }});
+            bbLo.setData(DATA.bb_lo);
+
+            const state = {{ ema: true, vwap: true, st: true, bb: true, pat: true }};
+            function toggleLayer(key) {{
+              state[key] = !state[key];
+              document.getElementById('btn-' + key).classList.toggle('active', state[key]);
+              if (key === 'ema') {{
+                ema9.applyOptions({{ visible: state.ema }});
+                ema21.applyOptions({{ visible: state.ema }});
+                ema50.applyOptions({{ visible: state.ema }});
+              }} else if (key === 'vwap') {{
+                vwapLine.applyOptions({{ visible: state.vwap }});
+              }} else if (key === 'st') {{
+                stBull.applyOptions({{ visible: state.st }});
+                stBear.applyOptions({{ visible: state.st }});
+              }} else if (key === 'bb') {{
+                bbUp.applyOptions({{ visible: state.bb }});
+                bbLo.applyOptions({{ visible: state.bb }});
+              }} else if (key === 'pat') {{
+                candleSeries.setMarkers(state.pat ? DATA.markers : []);
+              }}
+            }}
+
+            // Real-time 1-second Candle Countdown Timer (just like Upstox's 02:57 timer!)
+            function updateCountdown() {{
+              const nowSec = Math.floor(Date.now() / 1000);
+              const interval = DATA.interval_sec || 300;
+              const rem = interval - (nowSec % interval);
+              const mm = String(Math.floor(rem / 60)).padStart(2, '0');
+              const ss = String(rem % 60).padStart(2, '0');
+              document.getElementById('cd-badge').textContent = mm + ':' + ss;
+            }}
+            updateCountdown();
+            setInterval(updateCountdown, 1000);
+
+            window.addEventListener('resize', () => {{
+              chart.applyOptions({{ width: box.clientWidth, height: box.clientHeight }});
+            }});
+          </script>
+        </body>
+        </html>
+        """
+        components.html(html_code, height=height + 4, scrolling=False)
+    HAS_TV_CHART = True
 
 try:
     from signal_core import compute_live_futures_vwap
