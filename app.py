@@ -1,19 +1,16 @@
 """
-app.py — NIFTY V9.0 PRO Personal Options Trading & Research Desk (Streamlit Edition).
-Resolves all 8 V8.8 checklist items:
-1. Real Upstox WebSocket V3 live tick & Bid/Ask depth streaming (with Protobuf wire + JSON decoder).
-2. Complete Upstox V2 OAuth 2.0 login flow, callback handler, and 03:30 AM IST token expiry tracker.
-3. Historical Option Bid/Ask snapshot replay, contract tuple/key matching, MAE/MFE, & walk-forward report.
-4. Multi-Layer OI confirmation (ATM PCR + 3x3 ATM OI Buildup Vote + Futures OI + OI Walls) integrated into final signal.
-5. Persistent SQLite WAL-mode database with corruption auto-recovery, signal audit log, & full ZIP/CSV backup.
-6. 8-Point Read-Only Upstox Account Integration Test Runner built into the UI.
-7. Multi-Week Live Paper Validation Scorecard (tracks clean sessions, trade count, win rate, profit factor).
-8. Strict Read-Only Safety Interlocks (LIVE_TRADING_ENABLED=False, REAL_ORDERS_ENABLED=False; zero order endpoints).
+app.py — NIFTY V9.1 PRO Personal Options Trading & Research Desk (Streamlit Edition).
+Upgrades in V9.1 Live-Stream Edition:
+- Automatic real-time updating NIFTY Spot Price + Current Month Future VWAP side-by-side
+  in a live @st.fragment header bar (updates every 2–3 seconds automatically like Upstox terminal,
+  using Upstox WebSocket V3 stream + instant REST quote fallback, zero manual refresh needed).
+- Auto-syncs OPEN paper trades (Trailing SL & Target) on every live tick.
+- Gap-free full-width Plotly candlestick charts (hides non-trading overnight & weekend hours).
+- Multi-Layer OI confirmation, OAuth 2.0, Bid/Ask Replay, SQLite WAL Persistence, & 8-Point Integration Tests.
 """
 from __future__ import annotations
 
 import io
-import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -29,6 +26,7 @@ from integration_tests_v90 import run_upstox_integration_suite
 from replay_engine import replay_bid_ask_trades, walk_forward_report
 from signal_core import (
     candidate_picker,
+    compute_live_futures_vwap,
     compute_oi_confirmation,
     compute_orb_levels,
     detect_candlestick_patterns,
@@ -48,7 +46,7 @@ from upstox_oauth_ws import (
     token_remaining_minutes,
 )
 
-APP_VERSION = "9.0.0-PRO"
+APP_VERSION = "9.1.0-PRO"
 IST = ZoneInfo("Asia/Kolkata")
 DATA_DIR = Path("data")
 DATA_DIR.mkdir(exist_ok=True)
@@ -59,7 +57,7 @@ REAL_ORDERS_ENABLED = False
 PAPER_TRADING_ENABLED = True
 assert LIVE_TRADING_ENABLED is False and REAL_ORDERS_ENABLED is False
 
-st.set_page_config(page_title="NIFTY V9.0 PRO — Options Desk", page_icon="📈", layout="wide")
+st.set_page_config(page_title="NIFTY V9.1 PRO — Live Options Desk", page_icon="📈", layout="wide")
 
 
 @st.cache_resource
@@ -117,6 +115,7 @@ def parse_candles(payload: dict) -> pd.DataFrame:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def resolve_nearest_nifty_future() -> dict | None:
+    """Resolves the active Current Month NIFTY Futures contract from Upstox instrument master."""
     try:
         import requests
         url = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
@@ -264,6 +263,148 @@ def fetch_exact_charges(client: ReadOnlyUpstox | None, instrument_key: str, qty:
         return 45.0
 
 
+def fetch_live_spot_and_future_quotes(
+    client: ReadOnlyUpstox,
+    underlying_key: str,
+    fut_key: Optional[str],
+    ws_ticks: dict[str, dict],
+) -> tuple[dict, dict]:
+    """
+    Returns (spot_tick, fut_tick) using live WebSocket V3 ticks first, and seamlessly
+    falling back to Upstox /v2/market-quote/quotes if WS has not yet received a frame
+    or lacks Futures average_price (VWAP).
+    """
+    spot_t = dict(ws_ticks.get(underlying_key) or {})
+    fut_t = dict(ws_ticks.get(fut_key) or {}) if fut_key else {}
+
+    need_rest = (float(spot_t.get("ltp") or 0.0) <= 0.0) or (fut_key and float(fut_t.get("ltp") or 0.0) <= 0.0)
+    if need_rest:
+        keys = [underlying_key] + ([fut_key] if fut_key else [])
+        try:
+            payload = client.get("/v2/market-quote/quotes", {"instrument_key": ",".join(keys)})
+            data = payload.get("data") or {}
+            for _, node in data.items():
+                if not isinstance(node, dict):
+                    continue
+                tok = str(node.get("instrument_token") or "")
+                ltp = float(node.get("last_price") or 0.0)
+                ohlc = node.get("ohlc") or {}
+                cp = float(ohlc.get("close") or node.get("net_change") or 0.0)
+                atp = float(node.get("average_price") or 0.0)
+                vol = int(node.get("volume") or 0)
+                oi = float(node.get("oi") or 0.0)
+                depth = node.get("depth") or {}
+                buys = depth.get("buy") or []
+                sells = depth.get("sell") or []
+                bp = float(buys[0].get("price") or 0.0) if buys else 0.0
+                ap = float(sells[0].get("price") or 0.0) if sells else 0.0
+
+                if tok == underlying_key and ltp > 0:
+                    spot_t.update({"instrument_key": underlying_key, "ltp": ltp, "cp": cp})
+                elif fut_key and tok == fut_key and ltp > 0:
+                    fut_t.update({
+                        "instrument_key": fut_key,
+                        "ltp": ltp,
+                        "cp": cp,
+                        "atp": atp,
+                        "volume": vol,
+                        "oi": oi,
+                        "bid_price": bp,
+                        "ask_price": ap,
+                    })
+        except Exception:
+            pass
+    return spot_t, fut_t
+
+
+def run_full_signal_evaluation(
+    client: ReadOnlyUpstox,
+    underlying: str,
+    expiry_choice: str,
+    require_oi_gate: bool,
+    risk_budget: float,
+    max_spread: float,
+    tg_token: str = "",
+    tg_chat: str = "",
+):
+    """Fetches 5m/15m candles, Futures 1m->5m OI & VWAP, PDH/PDL, and Option Chain, and evaluates V9.1 signal."""
+    c5 = fetch_combined_candles(client, underlying, interval=5, lookback_days=7)
+    c15 = fetch_combined_candles(client, underlying, interval=15, lookback_days=10)
+
+    fut_meta = resolve_nearest_nifty_future()
+    fut_5m = pd.DataFrame()
+    if fut_meta:
+        try:
+            f_enc = quote(fut_meta["instrument_key"], safe="")
+            raw_f1 = parse_candles(client.get(f"/v3/historical-candle/intraday/{f_enc}/minutes/1"))
+            fut_5m = resample_futures_oi(remove_incomplete_candle(raw_f1, 1), target_minutes=5)
+        except Exception:
+            fut_5m = pd.DataFrame()
+
+    prev_day = fetch_previous_day_levels(client, underlying)
+    exp_dates, all_contracts = resolve_option_expiries(client, underlying)
+    exp_idx = 0 if "Current" in expiry_choice else (1 if "Next" in expiry_choice else 2)
+    selected_expiry = exp_dates[min(exp_idx, len(exp_dates) - 1)]
+    contracts = [c for c in all_contracts if str(c.get("expiry", "")).startswith(selected_expiry)]
+    chain_df = load_chain(client, underlying, selected_expiry)
+
+    ind5 = indicators(c5, futures_df=fut_5m)
+    sig = signal_engine(
+        c5,
+        c15,
+        chain=chain_df,
+        prev_chain=st.session_state.get("prev_chain"),
+        fut_5m=fut_5m,
+        require_oi_confirmation=require_oi_gate,
+    )
+
+    st.session_state["prev_chain"] = chain_df.copy()
+    st.session_state["candles"] = ind5
+    st.session_state["candles15"] = c15
+    st.session_state["fut_5m"] = fut_5m
+    st.session_state["fut_meta"] = fut_meta
+    st.session_state["prev_day"] = prev_day
+    st.session_state["chain"] = chain_df
+    st.session_state["contracts"] = contracts
+    st.session_state["signal"] = sig
+    st.session_state["last_full_eval_ist"] = now_ist().strftime("%H:%M:%S IST")
+
+    spot_now = float(ind5.iloc[-1]["close"])
+    db.log_signal_evaluation(sig, spot_now)
+
+    if sig.get("decision") in ("BUY CALL", "BUY PUT"):
+        wanted_side = "CE" if sig["decision"] == "BUY CALL" else "PE"
+        matching = [c for c in contracts if str(c.get("instrument_type")).upper() == wanted_side]
+        lot_sz = int(matching[0].get("lot_size", 0)) if matching else 0
+        pick = candidate_picker(
+            chain_df,
+            spot_now,
+            wanted_side,
+            lot_sz,
+            risk_budget,
+            max_spread,
+            sig.get("invalidation"),
+            sig.get("target_underlying"),
+            sig.get("underlying_entry"),
+        )
+        st.session_state["auto_pick"] = pick
+        if pick and tg_token and tg_chat:
+            sig_dedup = f"{sig['decision']}_{int(pick['strike'])}_{datetime.now(IST).strftime('%Y%m%d_%H')}"
+            if st.session_state.get("last_tg_sig_key") != sig_dedup:
+                ok_s, _ = send_telegram_alert(
+                    tg_token,
+                    tg_chat,
+                    f"🚀 *NIFTY V9.1 PRO SIGNAL: {sig['decision']}*\n"
+                    f"Contract: `{int(pick['strike'])} {wanted_side}` (Δ `{pick.get('delta')}`)\n"
+                    f"Entry: `₹{pick['entry_reference']}` | SL: `₹{pick['stop_reference']}` | Target: `₹{pick['target_reference']}`\n"
+                    f"Qty: `{pick['recommended_qty']}` | Est Risk: `₹{pick['total_risk_est']}`",
+                )
+                if ok_s:
+                    st.session_state["last_tg_sig_key"] = sig_dedup
+    else:
+        st.session_state["auto_pick"] = None
+
+
 # -------------------- OAUTH CALLBACK HANDLER --------------------
 qp = st.query_params
 if "code" in qp and qp.get("code"):
@@ -291,8 +432,8 @@ if "code" in qp and qp.get("code"):
 
 
 # -------------------- HEADER & DB RECOVERY NOTICE --------------------
-st.title("📈 NIFTY V9.0 PRO — Personal Options Trading Desk")
-st.caption("WebSocket V3 Live Stream • OAuth 2.0 • OI-Confirmed MTF Signals • Bid/Ask Replay • SQLite WAL Persistence • Paper Only")
+st.title("📈 NIFTY V9.1 PRO — Live Options Trading Desk")
+st.caption("Auto-Live Spot & Current Month Future VWAP • WebSocket V3 • OAuth 2.0 • OI-Confirmed MTF Signals • Paper Only")
 
 if db.recovery_notice:
     st.warning(f"Database Recovery Notice: {db.recovery_notice}")
@@ -320,6 +461,12 @@ with st.sidebar:
     consent = st.checkbox("I explicitly authorize read-only Upstox API requests for this session.")
 
     st.divider()
+    st.subheader("⚡ Real-Time Auto-Stream Settings")
+    live_auto_stream = st.toggle("🟢 Auto-Update Spot & Future VWAP Live", value=True)
+    live_tick_sec = st.selectbox("Live Ticker Speed (Seconds)", [2, 3, 5, 10], index=1)
+    auto_eval_signal = st.toggle("🔄 Auto-Refresh Full Signal (Every 45s)", value=False)
+
+    st.divider()
     st.subheader("⚙️ Strategy & Risk Controls")
     underlying = st.text_input("NIFTY Underlying Key", "NSE_INDEX|Nifty 50")
     require_oi_gate = st.checkbox("Enforce OI Confirmation in Signal (PCR + 3+3 Vote + Walls)", value=True)
@@ -331,22 +478,117 @@ with st.sidebar:
         tg_token = _secret("TELEGRAM_BOT_TOKEN") or _secret("telegram_bot_token") or st.text_input("Bot Token", type="password")
         tg_chat = _secret("TELEGRAM_CHAT_ID") or _secret("telegram_chat_id") or st.text_input("Chat ID")
         if st.button("Send Test Alert", use_container_width=True):
-            ok_t, msg_t = send_telegram_alert(tg_token, tg_chat, "✅ *NIFTY V9.0 PRO*: Connected & Ready!")
+            ok_t, msg_t = send_telegram_alert(tg_token, tg_chat, "✅ *NIFTY V9.1 PRO*: Connected & Ready!")
             st.success("Sent!") if ok_t else st.error(msg_t)
 
 client = get_client()
+fut_meta_global = resolve_nearest_nifty_future() if (consent and client) else None
+if fut_meta_global:
+    st.session_state["fut_meta"] = fut_meta_global
 
-# Sync OPEN paper trades against live WebSocket V3 ticks + latest Option Chain
-live_ws_ticks = ws_mgr.get_latest_ticks()
-sync_out = db.sync_open_trades_with_quotes(
-    live_quotes=live_ws_ticks,
-    chain=st.session_state.get("chain"),
-    charges_fn=lambda ikey, qty, en, ex: fetch_exact_charges(client, ikey, qty, en, ex),
-)
-for ev in sync_out.get("events", []):
-    st.toast(ev, icon="🔔")
-    if tg_token and tg_chat:
-        send_telegram_alert(tg_token, tg_chat, f"🔔 *NIFTY V9.0 Paper Event*\n`{ev}`")
+# -------------------- LIVE AUTO-UPDATING TICKER BAR (SPOT + CURRENT MONTH FUTURE VWAP) --------------------
+def render_live_ticker_bar():
+    if not (consent and client):
+        st.info("Sidebar (`>>`) khol ke Upstox Token pao te Read-Only Consent tick karo — Spot te Current Month Future VWAP apne aap live chalange.")
+        return
+
+    fut_meta = st.session_state.get("fut_meta") or resolve_nearest_nifty_future()
+    fut_key = fut_meta["instrument_key"] if fut_meta else None
+    fut_sym = fut_meta["trading_symbol"] if fut_meta else "NIFTY FUT"
+
+    # Auto-connect WebSocket V3 in background for Spot + Current Month Future + India VIX + Open Trades
+    ws_stat = ws_mgr.status_snapshot()
+    if live_auto_stream and ws_stat["status"] in ("DISCONNECTED", "STOPPED") and not st.session_state.get("ws_auto_attempted"):
+        st.session_state["ws_auto_attempted"] = True
+        try:
+            sub_keys = [underlying, "NSE_INDEX|India VIX"]
+            if fut_key:
+                sub_keys.append(fut_key)
+            open_df = db.load_paper_trades()
+            for ik in open_df.loc[open_df["status"] == "OPEN", "instrument_key"].dropna().unique():
+                sub_keys.append(str(ik))
+            ws_mgr.start(get_active_token(), list(dict.fromkeys(sub_keys)), mode="full")
+        except Exception:
+            pass
+
+    ws_ticks = ws_mgr.get_latest_ticks()
+    spot_t, fut_t = fetch_live_spot_and_future_quotes(client, underlying, fut_key, ws_ticks)
+
+    spot_ltp = float(spot_t.get("ltp") or 0.0)
+    spot_cp = float(spot_t.get("cp") or 0.0)
+    if spot_ltp <= 0 and "candles" in st.session_state and not st.session_state["candles"].empty:
+        spot_ltp = float(st.session_state["candles"].iloc[-1]["close"])
+
+    spot_chg = round(spot_ltp - spot_cp, 2) if (spot_ltp > 0 and spot_cp > 0) else None
+    spot_delta_str = f"{spot_chg:+.2f} pts" if spot_chg is not None else "LIVE"
+
+    vwap_info = compute_live_futures_vwap(fut_5m=st.session_state.get("fut_5m"), live_fut_tick=fut_t)
+    fut_vwap = vwap_info["fut_vwap"]
+    fut_ltp = vwap_info["fut_ltp"]
+    diff_vwap = vwap_info["diff_from_vwap"]
+
+    st.session_state["live_spot_ltp"] = spot_ltp
+    st.session_state["live_fut_vwap"] = fut_vwap
+    st.session_state["live_fut_ltp"] = fut_ltp
+
+    # Sync OPEN paper trades automatically on every live tick
+    sync_out = db.sync_open_trades_with_quotes(
+        live_quotes=ws_ticks,
+        chain=st.session_state.get("chain"),
+        charges_fn=lambda ikey, qty, en, ex: fetch_exact_charges(client, ikey, qty, en, ex),
+    )
+    for ev in sync_out.get("events", []):
+        st.toast(ev, icon="🔔")
+        if tg_token and tg_chat:
+            send_telegram_alert(tg_token, tg_chat, f"🔔 *NIFTY V9.1 Paper Event*\n`{ev}`")
+
+    # Side-by-side Live Header Bar: LEFT = NIFTY Spot Price | RIGHT = Current Month Future VWAP
+    t1, t2, t3, t4 = st.columns([1.2, 1.3, 1.1, 1.0])
+    t1.metric(
+        label="🟢 NIFTY Spot (Live)",
+        value=f"{spot_ltp:,.2f}" if spot_ltp > 0 else "Loading...",
+        delta=spot_delta_str,
+    )
+    vwap_delta = (
+        f"Fut {fut_ltp:,.1f} ({diff_vwap:+.1f} vs VWAP)"
+        if (finite(fut_ltp) and finite(diff_vwap))
+        else vwap_info["source"]
+    )
+    t2.metric(
+        label=f"📊 {fut_sym} VWAP (Live)",
+        value=f"{fut_vwap:,.2f}" if finite(fut_vwap) else "Fetching...",
+        delta=vwap_delta,
+    )
+    t3.metric(
+        label="⚡ Live Feed",
+        value="WS V3 LIVE" if ws_stat["ticks_received"] > 0 else "AUTO-QUOTE",
+        delta=f"Ticks: {ws_stat['ticks_received']} @ {now_ist().strftime('%H:%M:%S')}",
+    )
+    if sync_out["open_positions"]:
+        pos0 = sync_out["open_positions"][0]
+        t4.metric(
+            label=f"Open: {pos0['contract']}",
+            value=f"₹{pos0['live_bid']:.2f}",
+            delta=f"P&L ₹{pos0['live_pnl']:+,.0f}",
+        )
+    else:
+        sig_cur = st.session_state.get("signal") or {}
+        t4.metric(
+            label="Signal Status",
+            value=str(sig_cur.get("decision", "READY")),
+            delta=f"Score {sig_cur.get('score', 0)}/10",
+        )
+
+
+if live_auto_stream and (consent and client) and hasattr(st, "fragment"):
+    @st.fragment(run_every=int(live_tick_sec))
+    def live_ticker_fragment():
+        render_live_ticker_bar()
+    live_ticker_fragment()
+else:
+    render_live_ticker_bar()
+
+st.divider()
 
 # -------------------- MAIN TABS --------------------
 tabs = st.tabs([
@@ -360,109 +602,51 @@ tabs = st.tabs([
 
 # ==================== TAB 1: PRO SIGNAL DESK ====================
 with tabs[0]:
-    if sync_out["open_positions"]:
-        for pos in sync_out["open_positions"]:
-            trail_badge = " | 🔄 SL Trailed" if pos["trailed"] else ""
-            st.info(
-                f"**OPEN PAPER POSITION:** `{pos['contract']}` | Entry: `₹{pos['entry']}` | "
-                f"Live Bid: `₹{pos['live_bid']}` | SL: `₹{pos['stop']}` | Target: `₹{pos['target']}` | "
-                f"**Live P&L: `₹{pos['live_pnl']:+,.2f}`**{trail_badge}"
-            )
-
     c_btn1, c_btn2 = st.columns([2, 1])
     expiry_choice = c_btn2.selectbox("Option Expiry", ["Current Expiry (Nearest)", "Next Expiry (2nd)", "Monthly / 3rd Expiry"], index=0)
 
-    if c_btn1.button(
+    manual_eval = c_btn1.button(
         "🔄 Fetch 5m/15m Candles + Futures OI + Option Chain & Evaluate Signal",
         disabled=not (consent and client),
         type="primary",
         use_container_width=True,
-    ):
+    )
+
+    if manual_eval:
         try:
-            with st.spinner("Fetching multi-day 5m & 15m candles, NIFTY Futures OI, PDH/PDL, and Option Chain..."):
-                c5 = fetch_combined_candles(client, underlying, interval=5, lookback_days=7)
-                c15 = fetch_combined_candles(client, underlying, interval=15, lookback_days=10)
-
-                fut_meta = resolve_nearest_nifty_future()
-                fut_5m = pd.DataFrame()
-                if fut_meta:
-                    try:
-                        f_enc = quote(fut_meta["instrument_key"], safe="")
-                        raw_f1 = parse_candles(client.get(f"/v3/historical-candle/intraday/{f_enc}/minutes/1"))
-                        fut_5m = resample_futures_oi(remove_incomplete_candle(raw_f1, 1), target_minutes=5)
-                    except Exception:
-                        fut_5m = pd.DataFrame()
-
-                prev_day = fetch_previous_day_levels(client, underlying)
-                exp_dates, all_contracts = resolve_option_expiries(client, underlying)
-                exp_idx = 0 if "Current" in expiry_choice else (1 if "Next" in expiry_choice else 2)
-                selected_expiry = exp_dates[min(exp_idx, len(exp_dates) - 1)]
-                contracts = [c for c in all_contracts if str(c.get("expiry", "")).startswith(selected_expiry)]
-                chain_df = load_chain(client, underlying, selected_expiry)
-
-                ind5 = indicators(c5, futures_df=fut_5m)
-                sig = signal_engine(
-                    c5,
-                    c15,
-                    chain=chain_df,
-                    prev_chain=st.session_state.get("prev_chain"),
-                    fut_5m=fut_5m,
-                    require_oi_confirmation=require_oi_gate,
+            with st.spinner("Fetching multi-day 5m & 15m candles, NIFTY Futures OI & VWAP, PDH/PDL, and Option Chain..."):
+                run_full_signal_evaluation(
+                    client, underlying, expiry_choice, require_oi_gate,
+                    risk_budget, max_spread, tg_token, tg_chat
                 )
-
-                st.session_state["prev_chain"] = chain_df.copy()
-                st.session_state["candles"] = ind5
-                st.session_state["candles15"] = c15
-                st.session_state["fut_5m"] = fut_5m
-                st.session_state["fut_meta"] = fut_meta
-                st.session_state["prev_day"] = prev_day
-                st.session_state["chain"] = chain_df
-                st.session_state["contracts"] = contracts
-                st.session_state["signal"] = sig
-
-                spot_now = float(ind5.iloc[-1]["close"])
-                db.log_signal_evaluation(sig, spot_now)
-
-                # Auto-build option candidate if BUY CALL / BUY PUT
-                if sig.get("decision") in ("BUY CALL", "BUY PUT"):
-                    wanted_side = "CE" if sig["decision"] == "BUY CALL" else "PE"
-                    matching = [c for c in contracts if str(c.get("instrument_type")).upper() == wanted_side]
-                    lot_sz = int(matching[0].get("lot_size", 0)) if matching else 0
-                    pick = candidate_picker(
-                        chain_df,
-                        spot_now,
-                        wanted_side,
-                        lot_sz,
-                        risk_budget,
-                        max_spread,
-                        sig.get("invalidation"),
-                        sig.get("target_underlying"),
-                        sig.get("underlying_entry"),
-                    )
-                    st.session_state["auto_pick"] = pick
-                    if pick and tg_token and tg_chat:
-                        send_telegram_alert(
-                            tg_token,
-                            tg_chat,
-                            f"🚀 *NIFTY V9.0 PRO SIGNAL: {sig['decision']}*\n"
-                            f"Contract: `{int(pick['strike'])} {wanted_side}` (Δ `{pick.get('delta')}`)\n"
-                            f"Entry: `₹{pick['entry_reference']}` | SL: `₹{pick['stop_reference']}` | Target: `₹{pick['target_reference']}`\n"
-                            f"Qty: `{pick['recommended_qty']}` | Est Risk: `₹{pick['total_risk_est']}`",
-                        )
-                else:
-                    st.session_state["auto_pick"] = None
-
-            st.success("V9.0 MTF + OI-Confirmed Signal Evaluated!")
+            st.success("V9.1 MTF + OI-Confirmed Signal Evaluated!")
         except Exception as exc:
             st.error(f"Fetch/Evaluation failed: {exc}")
 
-    if "candles" in st.session_state:
+    def render_signal_desk_body():
+        if auto_eval_signal and (consent and client) and "candles" in st.session_state:
+            try:
+                run_full_signal_evaluation(
+                    client, underlying, expiry_choice, require_oi_gate,
+                    risk_budget, max_spread, tg_token, tg_chat
+                )
+            except Exception:
+                pass
+
+        if "candles" not in st.session_state:
+            st.info("Tick the consent checkbox in the sidebar and click **Fetch 5m/15m Candles + Futures OI + Option Chain** to load full MTF & OI analysis.")
+            return
+
         df = st.session_state["candles"]
         last = df.iloc[-1]
         sig = st.session_state.get("signal", {"decision": "NO TRADE", "quality": "NOT CALCULATED", "score": 0, "reasons": []})
         oi_box = sig.get("oi") or {}
         prev_day = st.session_state.get("prev_day")
         orb = compute_orb_levels(df)
+
+        live_spot = float(st.session_state.get("live_spot_ltp") or last.close)
+        live_fvwap = st.session_state.get("live_fut_vwap")
+        fut_meta = st.session_state.get("fut_meta") or {}
 
         # Signal Decision Banner
         dec = sig.get("decision", "NO TRADE")
@@ -494,28 +678,32 @@ with tabs[0]:
                         target_price=float(auto_pick["target_reference"]),
                         risk_budget=float(risk_budget),
                         instrument_key=str(auto_pick["instrument_key"]),
-                        notes="AUTO_V90_SIGNAL",
+                        notes="AUTO_V91_SIGNAL",
                     )
                     st.toast(f"Paper Trade Opened: {tid}", icon="🚀")
                     st.rerun()
                 except Exception as exc:
                     st.error(str(exc))
 
-        # KPIs
+        # KPI Row 1: NIFTY Spot (Left) + Current Month Future VWAP (Right) + ATM PCR + 3+3 OI Vote
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("NIFTY Spot", f"{last.close:,.2f}")
-        k2.metric("ATM PCR (±500)", f"{oi_box['pcr']:.3f}" if finite(oi_box.get("pcr")) else "N/A")
-        k3.metric("3+3 OI Vote", str(oi_box.get("vote_bias", "N/A")), f"CE:{oi_box.get('bullish_ce', 0)}/3 | PE:{oi_box.get('bullish_pe', 0)}/3")
-        k4.metric("ADX 14 / ATR 14", f"{last.adx_14:.1f} / {last.atr_14:.1f}" if finite(last.adx_14) else "N/A")
+        k1.metric("NIFTY Spot", f"{live_spot:,.2f}")
+        k2.metric(
+            f"{fut_meta.get('trading_symbol', 'Curr Fut')} VWAP",
+            f"{live_fvwap:,.2f}" if finite(live_fvwap) else f"{last.vwap:,.2f}",
+        )
+        k3.metric("ATM PCR (±500)", f"{oi_box['pcr']:.3f}" if finite(oi_box.get("pcr")) else "N/A")
+        k4.metric("3+3 OI Vote", str(oi_box.get("vote_bias", "N/A")), f"CE:{oi_box.get('bullish_ce', 0)}/3 | PE:{oi_box.get('bullish_pe', 0)}/3")
 
+        # KPI Row 2
         k5, k6, k7, k8 = st.columns(4)
-        k5.metric("Call OI Wall (Res)", f"{oi_box['call_wall']:,.0f}" if finite(oi_box.get("call_wall")) else "N/A")
-        k6.metric("Put OI Wall (Sup)", f"{oi_box['put_wall']:,.0f}" if finite(oi_box.get("put_wall")) else "N/A")
+        k5.metric("ADX 14 / ATR 14", f"{last.adx_14:.1f} / {last.atr_14:.1f}" if finite(last.adx_14) else "N/A")
+        k6.metric("Call / Put OI Wall", f"{int(oi_box['call_wall'])} / {int(oi_box['put_wall'])}" if (finite(oi_box.get("call_wall")) and finite(oi_box.get("put_wall"))) else "N/A")
         k7.metric("PDH / PDL", f"{prev_day['pdh']:.0f} / {prev_day['pdl']:.0f}" if prev_day else "N/A")
         k8.metric("15m ORB H/L", f"{orb['orb_high']:.0f} / {orb['orb_low']:.0f}" if orb else "N/A")
 
-        # Interactive Plotly Candlestick + EMA + Futures-Anchored VWAP + Supertrend + PDH/PDL/ORB
-        plot_df = df.tail(80).copy()
+        # Gap-Free Interactive Plotly Candlestick Chart
+        plot_df = df.tail(75).copy()
         plot_df["ist"] = plot_df["timestamp"].dt.tz_convert(IST)
         fig = go.Figure(data=[
             go.Candlestick(x=plot_df["ist"], open=plot_df["open"], high=plot_df["high"], low=plot_df["low"], close=plot_df["close"], name="NIFTY 5m"),
@@ -530,6 +718,13 @@ with tabs[0]:
         if orb:
             fig.add_hline(y=orb["orb_high"], line_dash="dot", line_color="#ffa726", annotation_text="ORB High")
             fig.add_hline(y=orb["orb_low"], line_dash="dot", line_color="#66bb6a", annotation_text="ORB Low")
+
+        fig.update_xaxes(
+            rangebreaks=[
+                dict(bounds=["sat", "mon"]),
+                dict(bounds=[15.5, 9.25], pattern="hour"),
+            ]
+        )
         fig.update_layout(xaxis_rangeslider_visible=False, height=400, margin=dict(l=10, r=10, t=25, b=10))
         st.plotly_chart(fig, use_container_width=True)
 
@@ -540,16 +735,24 @@ with tabs[0]:
             if isinstance(six_tbl, pd.DataFrame) and not six_tbl.empty:
                 st.caption(f"OI Comparison Basis: `{oi_box.get('basis')}` | Max Pain: `{oi_box.get('max_pain')}`")
                 st.dataframe(six_tbl, use_container_width=True, hide_index=True)
+
+    if auto_eval_signal and (consent and client) and hasattr(st, "fragment"):
+        @st.fragment(run_every=45)
+        def auto_signal_fragment():
+            render_signal_desk_body()
+        auto_signal_fragment()
     else:
-        st.info("Tick the consent checkbox in the sidebar and click **Fetch 5m/15m Candles + Futures OI + Option Chain**.")
+        render_signal_desk_body()
 
 
 # ==================== TAB 2: LIVE WEBSOCKET V3 STREAM ====================
 with tabs[1]:
     st.subheader("⚡ Upstox Market Data Feed V3 — Real-Time WebSocket Stream")
-    st.caption("Connects via `/v3/feed/market-data-feed/authorize` and decodes live binary Protobuf / JSON ticks in real time.")
+    st.caption("Streams live ticks for NIFTY Spot, Current Month NIFTY Future, India VIX, and ATM Option Strikes.")
 
     default_keys = ["NSE_INDEX|Nifty 50", "NSE_INDEX|India VIX"]
+    if fut_meta_global:
+        default_keys.append(fut_meta_global["instrument_key"])
     if "chain" in st.session_state and not st.session_state["chain"].empty:
         ch = st.session_state["chain"]
         spot_ref = float(ch["underlying_spot_price"].dropna().iloc[0]) if ch["underlying_spot_price"].notna().any() else 25000.0
@@ -564,7 +767,7 @@ with tabs[1]:
     auto_archive_ws = st.checkbox("Auto-archive valid Bid/Ask ticks to SQLite database", value=True)
 
     c_ws1, c_ws2, c_ws3 = st.columns(3)
-    if c_ws1.button("▶️ Start Live WebSocket V3", disabled=not (consent and client), type="primary", use_container_width=True):
+    if c_ws1.button("▶️ Start / Update Live WebSocket V3", disabled=not (consent and client), type="primary", use_container_width=True):
         try:
             keys_list = [k.strip() for k in ws_keys_text.replace(",", "\n").splitlines() if k.strip()]
 
@@ -613,7 +816,7 @@ with tabs[1]:
     if ticks_now:
         st.dataframe(pd.DataFrame(list(ticks_now.values())), use_container_width=True, hide_index=True)
     else:
-        st.info("Start the WebSocket V3 stream during market hours (or test handshake in Tab 6) to view millisecond ticks.")
+        st.info("WebSocket V3 connects automatically during live session; click Start/Update above to include Option Strike keys.")
 
 
 # ==================== TAB 3: OPTION CHAIN & OI ANALYTICS ====================
@@ -637,7 +840,7 @@ with tabs[2]:
         st.plotly_chart(oi_fig, use_container_width=True)
 
         st.dataframe(near.sort_values(["strike", "option_type"]), use_container_width=True, hide_index=True)
-        st.download_button("⬇️ Download Option Chain CSV", chain.to_csv(index=False), "option_chain_v90.csv", "text/csv")
+        st.download_button("⬇️ Download Option Chain CSV", chain.to_csv(index=False), "option_chain_v91.csv", "text/csv")
 
 
 # ==================== TAB 4: BID/ASK REPLAY & WALK-FORWARD ====================
@@ -678,7 +881,7 @@ with tabs[3]:
                 s4.metric("Net Replay P&L", f"₹{rep_sum['total_net_pnl']:+,.2f}")
                 if not rep_df.empty:
                     st.dataframe(rep_df, use_container_width=True, hide_index=True)
-                    st.download_button("⬇️ Download Replay Results CSV", rep_df.to_csv(index=False), "bid_ask_replay_v90.csv", "text/csv")
+                    st.download_button("⬇️ Download Replay Results CSV", rep_df.to_csv(index=False), "bid_ask_replay_v91.csv", "text/csv")
                 if rep_sum["rejections"]:
                     with st.expander("Rejected Signal Diagnostics"):
                         st.json(rep_sum["rejections"])
@@ -759,7 +962,7 @@ with tabs[4]:
     b1.download_button(
         "⬇️ Download Full SQLite Backup (.zip)",
         data=db.export_full_backup_zip(),
-        file_name=f"nifty_v90_backup_{datetime.now(IST).strftime('%Y%m%d_%H%M')}.zip",
+        file_name=f"nifty_v91_backup_{datetime.now(IST).strftime('%Y%m%d_%H%M')}.zip",
         mime="application/zip",
         use_container_width=True,
     )
@@ -799,4 +1002,4 @@ with tabs[5]:
         st.metric("Integration Checks Passed", f"{passed} / {len(res_df)}")
         st.dataframe(res_df, use_container_width=True, hide_index=True)
 
-st.caption(f"V{APP_VERSION} • Read-only research & paper desk • {now_ist().strftime('%d-%b-%Y %H:%M:%S IST')}")
+st.caption(f"V{APP_VERSION} • Auto-Live Spot & Future VWAP • {now_ist().strftime('%d-%b-%Y %H:%M:%S IST')}")

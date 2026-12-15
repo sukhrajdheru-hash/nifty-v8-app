@@ -236,6 +236,7 @@ def decode_upstox_v3_frame(frame: bytes | str) -> dict[str, dict]:
                 "ask_price": float(top_q.get("askP") or 0.0),
                 "bid_qty": int(top_q.get("bidQ") or 0),
                 "ask_qty": int(top_q.get("askQ") or 0),
+                "atp": float(mff.get("atp") or 0.0),
                 "oi": float(mff.get("oi") or 0.0),
                 "volume": int(mff.get("vtt") or 0),
                 "delta": float(greeks.get("delta") or 0.0),
@@ -280,6 +281,7 @@ def decode_upstox_v3_frame(frame: bytes | str) -> dict[str, dict]:
             "ask_price": 0.0,
             "bid_qty": 0,
             "ask_qty": 0,
+            "atp": 0.0,
             "oi": 0.0,
             "volume": 0,
             "delta": 0.0,
@@ -314,6 +316,8 @@ def decode_upstox_v3_frame(frame: bytes | str) -> dict[str, dict]:
                 og = _parse_proto_fields(mff_msg[3][0])
                 if 1 in og:
                     tick["delta"] = _as_double(og[1][0]) or 0.0
+            if 4 in mff_msg:
+                tick["atp"] = _as_double(mff_msg[4][0]) or 0.0
             if 5 in mff_msg:
                 tick["oi"] = _as_double(mff_msg[5][0]) or 0.0
             if 7 in mff_msg:
@@ -444,7 +448,7 @@ class UpstoxWebSocketV3Manager:
                 on_close=_on_close,
             )
             self._ws_app = ws_app
-            ws_app.run_forever(ping_interval=20, ping_timeout=10)
+            ws_app.run_forever(ping_interval=20, ping_timeout=10, reconnect=5)
 
         self._thread = threading.Thread(target=_runner, name="upstox-ws-v3", daemon=True)
         self._thread.start()
