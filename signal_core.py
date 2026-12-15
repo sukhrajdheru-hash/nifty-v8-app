@@ -387,6 +387,143 @@ def compute_oi_confirmation(
     }
 
 
+def analyze_atm_writer_buyer_dominance(
+    chain: Optional[pd.DataFrame],
+    spot: float,
+    prev_chain: Optional[pd.DataFrame] = None,
+) -> dict:
+    """
+    Analyzes exact ATM and surrounding (±100 pts) strikes to determine:
+    1. Exact ATM Strike (turns ITM immediately on a small favourable move, Delta ~0.48-0.55).
+    2. Where Put Writers vs. Call Writers are stronger (OI + OI Change + Price direction).
+    3. Where Call Buyers vs. Put Buyers are stronger (Volume + Long Buildup / Short Covering).
+    """
+    if chain is None or chain.empty or not finite(spot):
+        return {"available": False, "atm_strike": None, "atm_bias": "UNAVAILABLE", "table": pd.DataFrame(), "summary": "No chain data"}
+
+    x = chain.copy()
+    for col in ["strike", "ltp", "prev_close", "oi", "prev_oi", "volume", "delta", "bid_price", "ask_price"]:
+        if col in x.columns:
+            x[col] = pd.to_numeric(x[col], errors="coerce")
+        else:
+            x[col] = np.nan
+
+    x["eval_oi_chg"] = x["oi"] - x["prev_oi"]
+    x["eval_px_chg"] = x["ltp"] - x["prev_close"]
+
+    if prev_chain is not None and not prev_chain.empty:
+        m = x.merge(
+            prev_chain[["strike", "option_type", "oi", "ltp"]],
+            on=["strike", "option_type"],
+            how="left",
+            suffixes=("", "_snap"),
+        )
+        if m["oi_snap"].notna().any() and (m["oi"] != m["oi_snap"]).any():
+            x["eval_oi_chg"] = m["oi"] - m["oi_snap"]
+            x["eval_px_chg"] = m["ltp"] - m["ltp_snap"]
+
+    strikes = sorted(x["strike"].dropna().unique())
+    if not strikes:
+        return {"available": False, "atm_strike": None, "atm_bias": "UNAVAILABLE", "table": pd.DataFrame(), "summary": "No strikes"}
+
+    # Exact ATM strike (nearest 50-pt strike to spot)
+    atm_strike = float(min(strikes, key=lambda z: abs(z - spot)))
+    band_strikes = [s for s in strikes if abs(s - atm_strike) <= 100.0]
+
+    rows = []
+    for s in band_strikes:
+        ce_s = x[(x["strike"] == s) & (x["option_type"] == "CE")]
+        pe_s = x[(x["strike"] == s) & (x["option_type"] == "PE")]
+        if ce_s.empty or pe_s.empty:
+            continue
+        cr = ce_s.iloc[0]
+        pr = pe_s.iloc[0]
+
+        ce_oi = float(cr["oi"] or 0.0)
+        pe_oi = float(pr["oi"] or 0.0)
+        ce_oic = float(cr["eval_oi_chg"] or 0.0)
+        pe_oic = float(pr["eval_oi_chg"] or 0.0)
+        ce_pxc = float(cr["eval_px_chg"] or 0.0)
+        pe_pxc = float(pr["eval_px_chg"] or 0.0)
+        ce_vol = float(cr["volume"] or 0.0)
+        pe_vol = float(pr["volume"] or 0.0)
+
+        ce_pos = classify_oi_buildup(ce_oic, ce_pxc)
+        pe_pos = classify_oi_buildup(pe_oic, pe_pxc)
+
+        # Bullish dominance: Put Writers adding (SHORT_BUILDUP on PE) or Call Writers trapped (SHORT_COVERING on CE)
+        # Bearish dominance: Call Writers adding (SHORT_BUILDUP on CE) or Put Writers trapped (SHORT_COVERING on PE)
+        bull_pts = 0
+        bear_pts = 0
+        if pe_oi > ce_oi * 1.05:
+            bull_pts += 1
+        elif ce_oi > pe_oi * 1.05:
+            bear_pts += 1
+
+        if pe_pos == "SHORT_BUILDUP":
+            bull_pts += 2  # Put writers aggressively writing floor
+        elif pe_pos in ("LONG_BUILDUP", "SHORT_COVERING"):
+            bear_pts += 2  # Put buyers active or Put writers trapped
+
+        if ce_pos == "SHORT_BUILDUP":
+            bear_pts += 2  # Call writers aggressively writing ceiling
+        elif ce_pos in ("LONG_BUILDUP", "SHORT_COVERING"):
+            bull_pts += 2  # Call buyers active or Call writers trapped
+
+        if ce_vol > 0 or pe_vol > 0:
+            if ce_vol > pe_vol * 1.10 and ce_pxc > 0:
+                bull_pts += 1
+            elif pe_vol > ce_vol * 1.10 and pe_pxc > 0:
+                bear_pts += 1
+
+        if bull_pts >= bear_pts + 2:
+            verdict = "PUT_WRITERS_DOMINANT (BULLISH)"
+        elif bear_pts >= bull_pts + 2:
+            verdict = "CALL_WRITERS_DOMINANT (BEARISH)"
+        else:
+            verdict = "BALANCED / FIGHT"
+
+        rows.append({
+            "Strike": int(s),
+            "Type": "ATM (Exact)" if s == atm_strike else ("ITM_CE/OTM_PE" if s < spot else "OTM_CE/ITM_PE"),
+            "CE_OI": int(ce_oi),
+            "PE_OI": int(pe_oi),
+            "CE_Flow": ce_pos,
+            "PE_Flow": pe_pos,
+            "CE_Vol": int(ce_vol),
+            "PE_Vol": int(pe_vol),
+            "Writer_Buyer_Verdict": verdict,
+            "_bull_pts": bull_pts,
+            "_bear_pts": bear_pts,
+        })
+
+    tbl = pd.DataFrame(rows)
+    if tbl.empty:
+        return {"available": False, "atm_strike": atm_strike, "atm_bias": "UNAVAILABLE", "table": tbl, "summary": "Empty strike band"}
+
+    atm_row = tbl[tbl["Strike"] == int(atm_strike)].iloc[0]
+    tot_bull = int(tbl["_bull_pts"].sum())
+    tot_bear = int(tbl["_bear_pts"].sum())
+
+    if atm_row["_bull_pts"] > atm_row["_bear_pts"] and tot_bull >= tot_bear + 2:
+        atm_bias = "BULLISH"
+        summary = f"ATM {int(atm_strike)}: Put Writers & Call Buyers dominant ({tot_bull} vs {tot_bear})"
+    elif atm_row["_bear_pts"] > atm_row["_bull_pts"] and tot_bear >= tot_bull + 2:
+        atm_bias = "BEARISH"
+        summary = f"ATM {int(atm_strike)}: Call Writers & Put Buyers dominant ({tot_bear} vs {tot_bull})"
+    else:
+        atm_bias = "MIXED"
+        summary = f"ATM {int(atm_strike)}: Writers/Buyers balanced ({tot_bull} vs {tot_bear}) — wait for clear edge"
+
+    return {
+        "available": True,
+        "atm_strike": atm_strike,
+        "atm_bias": atm_bias,
+        "summary": summary,
+        "table": tbl.drop(columns=["_bull_pts", "_bear_pts"]),
+    }
+
+
 def signal_engine(
     df5: pd.DataFrame,
     df15: pd.DataFrame,
@@ -399,13 +536,20 @@ def signal_engine(
     breadth_declines: Optional[int] = None,
 ) -> dict:
     """
-    V9.0 PRO Multi-Timeframe + Multi-Layer OI Confluence Signal Engine.
-    Backward-compatible with V8.8 (if chain is None and require_oi_confirmation=False, evaluates price/MTF gates).
-    When chain is provided (default live flow), integrates PCR, 3+3 ATM OI Buildup Vote,
-    Futures OI buildup, and Call/Put OI wall proximity directly into the final BUY CALL / BUY PUT decision.
+    V9.2 PRO Institutional-Grade Confluence Signal Engine.
+    Eliminates false/spam signals by requiring ALL of:
+    1. 5m + 15m MTF Trend Alignment >= 9/10 (EMA9, EMA21, Futures-Anchored VWAP, Supertrend(10,3), MACD, RSI).
+    2. Strong Trend Momentum: 5m ADX-14 >= 20.0 and 15m ADX-14 >= 16.0 (blocks choppy sideways markets).
+    3. No opposing Candlestick reversal pattern on 5m or 15m.
+    4. Multi-Layer OI Confirmation:
+       - ATM PCR (>= 1.03 for Call, <= 0.97 for Put)
+       - 3+3 ATM OI Buildup Vote aligned
+       - ATM Strike Writer & Buyer Dominance aligned (Put Writers / Call Buyers for Call; Call Writers / Put Buyers for Put)
+       - At least 50 points clear runway before opposing Call/Put OI Wall.
     """
     spot_prelim = float(pd.to_numeric(df5["close"], errors="coerce").dropna().iloc[-1]) if (df5 is not None and not df5.empty) else np.nan
     oi_info = compute_oi_confirmation(chain, spot_prelim, prev_chain=prev_chain, fut_5m=fut_5m)
+    strike_dom = analyze_atm_writer_buyer_dominance(chain, spot_prelim, prev_chain=prev_chain)
 
     if len(df5) < 22 or len(df15) < 10:
         return {
@@ -414,12 +558,14 @@ def signal_engine(
             "score": 0,
             "reasons": [f"Warm-up in progress: 5m={len(df5)}/22, 15m={len(df15)}/10 completed candles."],
             "oi": oi_info,
+            "strike_dominance": strike_dom,
         }
 
     a = indicators(df5, futures_df=fut_5m)
     b = indicators(df15, futures_df=fut_5m)
     x = a.iloc[-1]
     y = b.iloc[-1]
+    bar_ts_iso = pd.to_datetime(x["timestamp"], utc=True).isoformat()
 
     required = [
         x.ema_9, x.ema_21, x.rsi_14, x.macd, x.macd_signal, x.atr_14, x.vwap, x.adx_14,
@@ -430,32 +576,37 @@ def signal_engine(
             "decision": "NO TRADE",
             "quality": "INDICATORS NOT READY",
             "score": 0,
+            "bar_ts": bar_ts_iso,
             "reasons": ["Indicator warm-up or missing values."],
             "oi": oi_info,
+            "strike_dominance": strike_dom,
         }
 
     spot = float(x.close)
     pat_5m = detect_candlestick_patterns(a)
     pat_15m = detect_candlestick_patterns(b)
 
-    # VIX sanity gate
     if vix is not None and finite(vix) and (float(vix) < 8.5 or float(vix) > 30.0):
         return {
             "decision": "NO TRADE",
             "quality": "EXTREME VIX",
             "score": 0,
+            "bar_ts": bar_ts_iso,
             "reasons": [f"India VIX ({vix}) outside safe option-buying regime (8.5–30.0)."],
             "oi": oi_info,
+            "strike_dominance": strike_dom,
         }
 
-    # ADX trend strength gate
-    if min(float(x.adx_14), float(y.adx_14)) < 16.0:
+    # Strict ADX trend strength gate (5m ADX >= 20, 15m ADX >= 16)
+    if float(x.adx_14) < 20.0 or float(y.adx_14) < 16.0:
         return {
             "decision": "NO TRADE",
             "quality": "WEAK TREND / CHOPPY",
             "score": 0,
-            "reasons": [f"ADX below 16 (5m={x.adx_14:.1f}, 15m={y.adx_14:.1f}); choppy sideways market."],
+            "bar_ts": bar_ts_iso,
+            "reasons": [f"Trend strength insufficient (5m ADX={x.adx_14:.1f} < 20 or 15m ADX={y.adx_14:.1f} < 16); avoiding fake breakout."],
             "oi": oi_info,
+            "strike_dominance": strike_dom,
         }
 
     bull_reasons = []
@@ -467,7 +618,7 @@ def signal_engine(
         (x.close > x.vwap, f"5m above VWAP ({x.vwap_source})", f"5m below VWAP ({x.vwap_source})"),
         (int(x.st_dir) == 1, "5m Supertrend bullish", "5m Supertrend bearish"),
         (x.macd > x.macd_signal, "5m MACD bullish", "5m MACD bearish"),
-        (50.0 < x.rsi_14 < 72.0, "5m RSI bullish zone (50-72)", "5m RSI bearish zone (28-50)"),
+        (52.0 <= x.rsi_14 <= 70.0, "5m RSI strong bullish (52-70)", "5m RSI bearish/weak"),
         (y.close > y.ema_21, "15m close above EMA21", "15m close below EMA21"),
         (y.ema_9 > y.ema_21, "15m EMA9 above EMA21", "15m EMA9 below EMA21"),
         (int(y.st_dir) == 1, "15m Supertrend bullish", "15m Supertrend bearish"),
@@ -481,51 +632,72 @@ def signal_engine(
 
     bull_score = sum([
         x.close > x.ema_21, x.ema_9 > x.ema_21, x.close > x.vwap, int(x.st_dir) == 1,
-        x.macd > x.macd_signal, 50.0 < x.rsi_14 < 72.0,
+        x.macd > x.macd_signal, 52.0 <= x.rsi_14 <= 70.0,
         y.close > y.ema_21, y.ema_9 > y.ema_21, int(y.st_dir) == 1, y.macd > y.macd_signal,
     ])
     bear_score = sum([
         x.close < x.ema_21, x.ema_9 < x.ema_21, x.close < x.vwap, int(x.st_dir) == -1,
-        x.macd < x.macd_signal, 28.0 < x.rsi_14 < 50.0,
+        x.macd < x.macd_signal, 30.0 <= x.rsi_14 <= 48.0,
         y.close < y.ema_21, y.ema_9 < y.ema_21, int(y.st_dir) == -1, y.macd < y.macd_signal,
     ])
 
-    # Layer 2: Integrated OI Confirmation (PCR + 3x3 ATM OI Buildup Vote + Futures OI + OI Walls)
+    # Layer 2: Integrated Multi-Layer OI + Strike Writer/Buyer Dominance Confirmation
     oi_bull_ok = True
     oi_bear_ok = True
+    oi_block_notes = []
     if oi_info["available"]:
         pcr = oi_info["pcr"]
         vb = oi_info["vote_bias"]
         cw = oi_info["call_wall"]
         pw = oi_info["put_wall"]
         foi = oi_info["fut_oi_change"]
+        dom_bias = strike_dom.get("atm_bias", "MIXED")
 
-        pcr_bull = finite(pcr) and pcr >= 1.02
-        pcr_bear = finite(pcr) and pcr <= 0.98
+        pcr_bull = finite(pcr) and pcr >= 1.03
+        pcr_bear = finite(pcr) and pcr <= 0.97
         vote_bull = vb == "BULLISH"
         vote_bear = vb == "BEARISH"
+        dom_bull = (not strike_dom.get("available")) or (dom_bias == "BULLISH")
+        dom_bear = (not strike_dom.get("available")) or (dom_bias == "BEARISH")
         fut_ok = (not finite(foi)) or (foi >= 0)
-        wall_bull_ok = (not finite(cw)) or (spot < cw - 15.0)
-        wall_bear_ok = (not finite(pw)) or (spot > pw + 15.0)
+        # Require at least 50 pts runway before opposing OI Wall
+        wall_bull_ok = (not finite(cw)) or (spot <= cw - 50.0)
+        wall_bear_ok = (not finite(pw)) or (spot >= pw + 50.0)
 
-        oi_bull_ok = pcr_bull and vote_bull and fut_ok and wall_bull_ok
-        oi_bear_ok = pcr_bear and vote_bear and fut_ok and wall_bear_ok
+        oi_bull_ok = pcr_bull and vote_bull and dom_bull and fut_ok and wall_bull_ok
+        oi_bear_ok = pcr_bear and vote_bear and dom_bear and fut_ok and wall_bear_ok
+
+        if not pcr_bull:
+            oi_block_notes.append(f"PCR {pcr} < 1.03")
+        if not vote_bull:
+            oi_block_notes.append(f"3+3 OI Vote={vb}")
+        if not dom_bull:
+            oi_block_notes.append(f"ATM Writers/Buyers={dom_bias}")
+        if not wall_bull_ok:
+            oi_block_notes.append(f"Too close to Call Wall {int(cw)}")
 
         if pcr_bull:
-            bull_reasons.append(f"ATM PCR bullish ({pcr:.2f} >= 1.02)")
+            bull_reasons.append(f"ATM PCR bullish ({pcr:.2f} >= 1.03)")
         if pcr_bear:
-            bear_reasons.append(f"ATM PCR bearish ({pcr:.2f} <= 0.98)")
+            bear_reasons.append(f"ATM PCR bearish ({pcr:.2f} <= 0.97)")
         if vote_bull:
             bull_reasons.append(f"3+3 ATM OI Vote BULLISH (CE:{oi_info['bullish_ce']}/3, PE:{oi_info['bullish_pe']}/3)")
         if vote_bear:
             bear_reasons.append(f"3+3 ATM OI Vote BEARISH (CE:{oi_info['bearish_ce']}/3, PE:{oi_info['bearish_pe']}/3)")
+        if strike_dom.get("available"):
+            if dom_bias == "BULLISH":
+                bull_reasons.append(strike_dom["summary"])
+            elif dom_bias == "BEARISH":
+                bear_reasons.append(strike_dom["summary"])
     elif require_oi_confirmation:
         return {
             "decision": "NO TRADE",
             "quality": "OI DATA REQUIRED",
             "score": max(bull_score, bear_score),
-            "reasons": ["Option chain OI data is required for V9.0 OI-confirmed signals."],
+            "bar_ts": bar_ts_iso,
+            "reasons": ["Option chain OI data is required for V9.2 OI-confirmed signals."],
             "oi": oi_info,
+            "strike_dominance": strike_dom,
         }
 
     # Layer 3: Optional NIFTY 50 Stock Breadth Gate
@@ -535,68 +707,94 @@ def signal_engine(
         if breadth_advances >= 35:
             oi_bear_ok = False
 
-    if pat_15m["bias"] == "BULLISH":
-        bull_reasons.append(f"15m Pattern: {', '.join(pat_15m['patterns'])}")
-    elif pat_15m["bias"] == "BEARISH":
-        bear_reasons.append(f"15m Pattern: {', '.join(pat_15m['patterns'])}")
+    # Block if opposing reversal candle just formed
+    opp_bear_candle = (pat_5m["bias"] == "BEARISH") or (pat_15m["bias"] == "BEARISH")
+    opp_bull_candle = (pat_5m["bias"] == "BULLISH") or (pat_15m["bias"] == "BULLISH")
 
-    # Final Confluence Gate (Price >= 8/10 + OI Confirmation)
-    if bull_score >= 8 and bear_score <= 2 and 45.0 <= float(x.rsi_14) <= 72.0:
+    # High-Conviction BUY CALL Gate (>= 9/10 MTF + No Bearish Candle + Full OI & ATM Writer Dominance)
+    if bull_score >= 9 and bear_score <= 1 and 52.0 <= float(x.rsi_14) <= 70.0:
+        if opp_bear_candle:
+            return {
+                "decision": "NO TRADE",
+                "quality": "REVERSAL CANDLE WARNING",
+                "score": bull_score,
+                "bar_ts": bar_ts_iso,
+                "reasons": bull_reasons + [f"Blocked by bearish reversal pattern: 5m={pat_5m['patterns']}, 15m={pat_15m['patterns']}"],
+                "oi": oi_info,
+                "strike_dominance": strike_dom,
+            }
         if require_oi_confirmation and not oi_bull_ok:
             return {
                 "decision": "NO TRADE",
                 "quality": "PRICE BULLISH / OI NOT CONFIRMED",
                 "score": bull_score,
-                "reasons": bull_reasons + [f"Blocked by OI gate: PCR={oi_info.get('pcr')}, 3+3 Vote={oi_info.get('vote_bias')}, CallWall={oi_info.get('call_wall')}"],
+                "bar_ts": bar_ts_iso,
+                "reasons": bull_reasons + [f"Blocked by OI/Writer gate: {', '.join(oi_block_notes)}"],
                 "oi": oi_info,
-                "patterns_5m": pat_5m["patterns"],
-                "patterns_15m": pat_15m["patterns"],
+                "strike_dominance": strike_dom,
             }
         return {
             "decision": "BUY CALL",
-            "quality": "HIGH CONFLUENCE (PRICE + MTF + OI)",
+            "quality": "VERIFIED INSTITUTIONAL CONFLUENCE (MTF + OI + ATM WRITERS)",
             "score": bull_score,
+            "bar_ts": bar_ts_iso,
             "reasons": bull_reasons,
             "underlying_entry": spot,
             "underlying_atr": float(x.atr_14),
             "invalidation": round(spot - 1.2 * float(x.atr_14), 2),
             "target_underlying": round(spot + 2.0 * float(x.atr_14), 2),
             "oi": oi_info,
+            "strike_dominance": strike_dom,
             "patterns_5m": pat_5m["patterns"],
             "patterns_15m": pat_15m["patterns"],
         }
 
-    if bear_score >= 8 and bull_score <= 2 and 28.0 <= float(x.rsi_14) <= 55.0:
+    # High-Conviction BUY PUT Gate (>= 9/10 MTF + No Bullish Candle + Full OI & ATM Writer Dominance)
+    if bear_score >= 9 and bull_score <= 1 and 30.0 <= float(x.rsi_14) <= 48.0:
+        if opp_bull_candle:
+            return {
+                "decision": "NO TRADE",
+                "quality": "REVERSAL CANDLE WARNING",
+                "score": bear_score,
+                "bar_ts": bar_ts_iso,
+                "reasons": bear_reasons + [f"Blocked by bullish reversal pattern: 5m={pat_5m['patterns']}, 15m={pat_15m['patterns']}"],
+                "oi": oi_info,
+                "strike_dominance": strike_dom,
+            }
         if require_oi_confirmation and not oi_bear_ok:
             return {
                 "decision": "NO TRADE",
                 "quality": "PRICE BEARISH / OI NOT CONFIRMED",
                 "score": bear_score,
-                "reasons": bear_reasons + [f"Blocked by OI gate: PCR={oi_info.get('pcr')}, 3+3 Vote={oi_info.get('vote_bias')}, PutWall={oi_info.get('put_wall')}"],
+                "bar_ts": bar_ts_iso,
+                "reasons": bear_reasons + [f"Blocked by OI/Writer gate: PCR={oi_info.get('pcr')}, Vote={oi_info.get('vote_bias')}, ATM={strike_dom.get('atm_bias')}"],
                 "oi": oi_info,
-                "patterns_5m": pat_5m["patterns"],
-                "patterns_15m": pat_15m["patterns"],
+                "strike_dominance": strike_dom,
             }
         return {
             "decision": "BUY PUT",
-            "quality": "HIGH CONFLUENCE (PRICE + MTF + OI)",
+            "quality": "VERIFIED INSTITUTIONAL CONFLUENCE (MTF + OI + ATM WRITERS)",
             "score": bear_score,
+            "bar_ts": bar_ts_iso,
             "reasons": bear_reasons,
             "underlying_entry": spot,
             "underlying_atr": float(x.atr_14),
             "invalidation": round(spot + 1.2 * float(x.atr_14), 2),
             "target_underlying": round(spot - 2.0 * float(x.atr_14), 2),
             "oi": oi_info,
+            "strike_dominance": strike_dom,
             "patterns_5m": pat_5m["patterns"],
             "patterns_15m": pat_15m["patterns"],
         }
 
     return {
         "decision": "NO TRADE",
-        "quality": "MIXED / NOT CONFIRMED",
+        "quality": "MIXED / WAITING FOR 9+ CONFLUENCE",
         "score": max(bull_score, bear_score),
-        "reasons": ["5m, 15m, and OI confirmations are not sufficiently aligned."],
+        "bar_ts": bar_ts_iso,
+        "reasons": ["Waiting for >= 9/10 MTF + OI + ATM Writer alignment."],
         "oi": oi_info,
+        "strike_dominance": strike_dom,
         "patterns_5m": pat_5m["patterns"],
         "patterns_15m": pat_15m["patterns"],
     }
@@ -615,9 +813,9 @@ def candidate_picker(
     now_dt: Optional[datetime] = None,
 ) -> Optional[dict]:
     """
-    Selects optimal liquid ATM / 1-step ITM option contract for BUY CALL (CE) or BUY PUT (PE),
-    calculates exact Entry, ATR-Delta Stop-Loss, and Target, and flags whether 1-lot risk
-    fits inside `risk_budget` (never silently hiding the Strike/SL/Target when 1-lot risk > budget).
+    Picks the EXACT ATM Strike (nearest 50-pt strike to Spot, Delta ~0.48-0.55) so that
+    as soon as NIFTY moves in your favour, the contract immediately becomes In-The-Money (ITM)
+    with maximum Delta acceleration and minimal Theta decay. Never picks far OTM strikes.
     """
     if chain is None or chain.empty or not finite(spot) or int(lot_size) <= 0:
         return None
@@ -636,26 +834,25 @@ def candidate_picker(
         0.0,
     )
 
-    # Focus within ±250 pts of spot; relax spread only if zero strikes pass strict spread
-    near = x[x["strike"].sub(spot).abs() <= 250.0].copy()
+    # Strictly restrict to Exact ATM or 1-step ITM (within 60 points of Spot) so it converts to ITM immediately!
+    if side == "CE":
+        near = x[x["strike"].between(spot - 60.0, spot + 35.0)].copy()
+    else:
+        near = x[x["strike"].between(spot - 35.0, spot + 60.0)].copy()
+
+    if near.empty:
+        near = x[x["strike"].sub(spot).abs() <= 100.0].copy()
     if near.empty:
         near = x.copy()
 
-    tight = near[near["spread_pct"] <= float(max_spread)].copy()
-    if not tight.empty:
-        near = tight
-
     if "delta" in near.columns and near["delta"].notna().any() and (near["delta"].abs() > 0).any():
         near["delta_abs"] = near["delta"].abs()
-        d_sub = near[near["delta_abs"].between(0.35, 0.70)].copy()
-        if not d_sub.empty:
-            near = d_sub
     else:
         near["delta_abs"] = 0.50
 
     ref_now = now_dt or datetime.now(IST)
     near["atm_distance"] = near["strike"].sub(spot).abs()
-    # Prefer ATM / 1-step ITM (lowest atm_distance) with highest OI
+    # Sort strictly by closest to Exact ATM first (never jumping to +100 OTM!)
     near = near.sort_values(["atm_distance", "oi"], ascending=[True, False])
 
     selected_row = None
@@ -671,8 +868,17 @@ def candidate_picker(
         selected_row = near.iloc[0]
 
     r = selected_row
+    strike_val = float(r["strike"])
     entry = float(r["ask_eff"])
     delta_abs = float(r["delta_abs"]) if finite(r["delta_abs"]) and float(r["delta_abs"]) > 0 else 0.50
+
+    # Calculate exact points needed for this ATM option to become In-The-Money (ITM)
+    if side == "CE":
+        pts_to_itm = max(0.0, round(strike_val - spot, 1))
+        moneyness = "ALREADY ITM" if spot > strike_val else f"ATM (+{pts_to_itm:.0f} pts to ITM)"
+    else:
+        pts_to_itm = max(0.0, round(spot - strike_val, 1))
+        moneyness = "ALREADY ITM" if spot < strike_val else f"ATM (-{pts_to_itm:.0f} pts to ITM)"
 
     stop_distance = abs(float(underlying_entry) - float(underlying_stop)) * delta_abs
     target_distance = abs(float(underlying_target) - float(underlying_entry)) * delta_abs
@@ -690,12 +896,14 @@ def candidate_picker(
 
     out = {k: (None if pd.isna(v) else v) for k, v in r.to_dict().items()}
     out.update({
-        "instrument_key": str(r.get("instrument_key") or f"NIFTY_{r.get('expiry', '')}_{int(r['strike'])}_{side}"),
+        "instrument_key": str(r.get("instrument_key") or f"NIFTY_{r.get('expiry', '')}_{int(strike_val)}_{side}"),
         "entry_reference": round(entry, 2),
         "stop_reference": round(stop, 2),
         "target_reference": round(target, 2),
         "sl_points": sl_pts,
         "target_points": tgt_pts,
+        "moneyness_label": moneyness,
+        "pts_to_itm": pts_to_itm,
         "lot_size": int(lot_size),
         "recommended_lots": int(lots),
         "recommended_qty": int(lots * int(lot_size)),
@@ -708,7 +916,7 @@ def candidate_picker(
             if within_budget
             else f"1-Lot ATR Risk is ₹{per_lot:.0f} (above your ₹{float(risk_budget):.0f} Sidebar limit)"
         ),
-        "method": "Delta-scaled underlying ATR invalidation/target; validate with Bid/Ask replay",
+        "method": "Exact ATM-to-ITM Strike + Delta-scaled ATR SL/Target",
     })
     return out
 

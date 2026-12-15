@@ -97,7 +97,7 @@ from upstox_oauth_ws import (
     token_remaining_minutes,
 )
 
-APP_VERSION = "9.1.0-PRO"
+APP_VERSION = "9.2.0-PRO"
 IST = ZoneInfo("Asia/Kolkata")
 DATA_DIR = Path("data")
 DATA_DIR.mkdir(exist_ok=True)
@@ -273,6 +273,7 @@ def load_chain(client: ReadOnlyUpstox, underlying: str, expiry: str) -> pd.DataF
                 "prev_close": md.get("close_price", md.get("cp")),
                 "oi": md.get("oi"),
                 "prev_oi": md.get("prev_oi"),
+                "volume": md.get("volume"),
                 "bid_price": md.get("bid_price"),
                 "ask_price": md.get("ask_price"),
                 "delta": gr.get("delta"),
@@ -283,7 +284,7 @@ def load_chain(client: ReadOnlyUpstox, underlying: str, expiry: str) -> pd.DataF
     df = pd.DataFrame(rows)
     if df.empty:
         raise RuntimeError("Option chain empty.")
-    for c in ["strike", "ltp", "prev_close", "oi", "prev_oi", "bid_price", "ask_price", "delta", "theta", "iv"]:
+    for c in ["strike", "ltp", "prev_close", "oi", "prev_oi", "volume", "bid_price", "ask_price", "delta", "theta", "iv"]:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df["oi_change"] = df["oi"] - df["prev_oi"]
     df["price_change"] = df["ltp"] - df["prev_close"]
@@ -377,9 +378,19 @@ def run_full_signal_evaluation(
     max_spread: float,
     tg_token: str = "",
     tg_chat: str = "",
+    force_manual: bool = False,
 ):
-    """Fetches 5m/15m candles, Futures 1m->5m OI & VWAP, PDH/PDL, and Option Chain, and evaluates V9.1 signal."""
+    """
+    Fetches 5m/15m candles, Futures 1m->5m OI & VWAP, PDH/PDL, and Option Chain,
+    and evaluates V9.2 signal with strict anti-spam candle-close & 15-minute cooldown lock.
+    """
     c5 = fetch_combined_candles(client, underlying, interval=5, lookback_days=7)
+    latest_bar_ts = pd.to_datetime(c5.iloc[-1]["timestamp"], utc=True).isoformat() if not c5.empty else ""
+
+    # If auto-refreshing (not manual click) and no new 5-minute candle has closed yet, skip re-alerting
+    if not force_manual and latest_bar_ts and st.session_state.get("last_evaluated_bar_ts") == latest_bar_ts:
+        return
+
     c15 = fetch_combined_candles(client, underlying, interval=15, lookback_days=10)
 
     fut_meta = resolve_nearest_nifty_future()
@@ -417,10 +428,24 @@ def run_full_signal_evaluation(
     st.session_state["prev_day"] = prev_day
     st.session_state["chain"] = chain_df
     st.session_state["contracts"] = contracts
-    st.session_state["signal"] = sig
+    st.session_state["last_evaluated_bar_ts"] = latest_bar_ts
     st.session_state["last_full_eval_ist"] = now_ist().strftime("%H:%M:%S IST")
 
     spot_now = float(ind5.iloc[-1]["close"])
+    now_dt = datetime.now(IST)
+
+    # Check if an active locked signal is still within its 15-minute cooldown window
+    locked = st.session_state.get("locked_signal")
+    if locked and not force_manual:
+        lock_until = pd.to_datetime(locked.get("lock_until_ist"))
+        same_dir_or_chop = sig.get("decision") in (locked.get("decision"), "NO TRADE")
+        if now_dt < lock_until and same_dir_or_chop:
+            # Keep the locked strike & levels stable so it never flip-flops every few seconds
+            st.session_state["signal"] = locked["signal"]
+            st.session_state["auto_pick"] = locked["pick"]
+            return
+
+    st.session_state["signal"] = sig
     db.log_signal_evaluation(sig, spot_now)
 
     if sig.get("decision") in ("BUY CALL", "BUY PUT"):
@@ -439,16 +464,30 @@ def run_full_signal_evaluation(
             sig.get("underlying_entry"),
         )
         st.session_state["auto_pick"] = pick
+
+        # Lock this confirmed signal + exact ATM strike for 15 minutes to prevent duplicate spam
+        lock_exp = (now_dt + timedelta(minutes=15)).isoformat()
+        st.session_state["locked_signal"] = {
+            "decision": sig["decision"],
+            "signal": sig,
+            "pick": pick,
+            "locked_at_ist": now_dt.strftime("%H:%M:%S IST"),
+            "lock_until_ist": lock_exp,
+        }
+
         if pick and tg_token and tg_chat:
-            sig_dedup = f"{sig['decision']}_{int(pick['strike'])}_{datetime.now(IST).strftime('%Y%m%d_%H')}"
+            # Deduplicate strictly by direction + 30-min time bucket (NEVER by fluctuating strike!)
+            bucket_30m = f"{now_dt.strftime('%Y%m%d_%H')}_{now_dt.minute // 30}"
+            sig_dedup = f"{sig['decision']}_{bucket_30m}"
             if st.session_state.get("last_tg_sig_key") != sig_dedup:
                 ok_s, _ = send_telegram_alert(
                     tg_token,
                     tg_chat,
-                    f"🚀 *NIFTY V9.1 PRO SIGNAL: {sig['decision']}*\n"
-                    f"Contract: `{int(pick['strike'])} {wanted_side}` (Δ `{pick.get('delta')}`)\n"
+                    f"🚀 *NIFTY V9.2 VERIFIED SIGNAL: {sig['decision']}*\n"
+                    f"Exact ATM Strike: `{int(pick['strike'])} {wanted_side}` ({pick.get('moneyness_label', 'ATM')})\n"
                     f"Entry: `₹{pick['entry_reference']}` | SL: `₹{pick['stop_reference']}` | Target: `₹{pick['target_reference']}`\n"
-                    f"Qty: `{pick['recommended_qty']}` | Est Risk: `₹{pick['total_risk_est']}`",
+                    f"Delta: `{pick.get('delta')}` | 1-Lot Risk: `₹{pick.get('risk_per_lot_est', pick['total_risk_est']):.0f}`\n"
+                    f"_(Locked for 15 mins — no duplicate alerts)_",
                 )
                 if ok_s:
                     st.session_state["last_tg_sig_key"] = sig_dedup
@@ -668,7 +707,7 @@ with tabs[0]:
             with st.spinner("Fetching multi-day 5m & 15m candles, NIFTY Futures OI & VWAP, PDH/PDL, and Option Chain..."):
                 run_full_signal_evaluation(
                     client, underlying, expiry_choice, require_oi_gate,
-                    risk_budget, max_spread, tg_token, tg_chat
+                    risk_budget, max_spread, tg_token, tg_chat, force_manual=True
                 )
             st.success("V9.1 MTF + OI-Confirmed Signal Evaluated!")
         except Exception as exc:
@@ -710,15 +749,21 @@ with tabs[0]:
 
         # Auto-Picked Contract & 1-Click Paper Trade Execution
         auto_pick = st.session_state.get("auto_pick")
+        locked_meta = st.session_state.get("locked_signal")
         if auto_pick:
             within_b = auto_pick.get("within_risk_budget", True)
+            lock_tag = f" | 🔒 Locked @ {locked_meta['locked_at_ist']}" if locked_meta else ""
             st.info(
-                f"🎯 **BUY {int(auto_pick['strike'])} {auto_pick['option_type']}** (Expiry: `{auto_pick.get('expiry')}` | Δ `{auto_pick.get('delta', 0.5)}`)\n\n"
-                f"• **Entry Price:** `₹{auto_pick['entry_reference']}`\n"
+                f"🎯 **BUY {int(auto_pick['strike'])} {auto_pick['option_type']}** — `{auto_pick.get('moneyness_label', 'ATM -> ITM')}` (Δ `{auto_pick.get('delta', 0.5)}`{lock_tag})\n\n"
+                f"• **Entry Price:** `₹{auto_pick['entry_reference']}` (Expiry: `{auto_pick.get('expiry')}`)\n"
                 f"• **Stop-Loss (SL):** `₹{auto_pick['stop_reference']}` (-`{auto_pick.get('sl_points', 0)}` pts)\n"
                 f"• **Target:** `₹{auto_pick['target_reference']}` (+`{auto_pick.get('target_points', 0)}` pts)\n"
                 f"• **1 Lot ({auto_pick['lot_size']} Qty):** Risk `₹{auto_pick.get('risk_per_lot_est', auto_pick['total_risk_est']):.0f}` | Reward `₹{auto_pick.get('reward_per_lot_est', 0):.0f}`"
             )
+            if locked_meta and st.button("🔓 Unlock Signal Cooldown (Allow Fresh Scan)"):
+                st.session_state.pop("locked_signal", None)
+                st.session_state.pop("last_evaluated_bar_ts", None)
+                st.rerun()
             if not within_b:
                 st.warning(f"⚠️ {auto_pick.get('risk_note')} — Increase Max Risk Per Trade in Sidebar (`>>`) to `₹{int(auto_pick.get('risk_per_lot_est', 1000)) + 100}` to log this paper trade.")
             if st.button("⚡ Open Paper Trade from Recommended Strike", type="primary", use_container_width=True):
@@ -784,7 +829,15 @@ with tabs[0]:
         fig.update_layout(xaxis_rangeslider_visible=False, height=400, margin=dict(l=10, r=10, t=25, b=10))
         st.plotly_chart(fig, use_container_width=True)
 
-        with st.expander("📋 Signal Gate Reasons & 3+3 ATM OI Buildup Breakdown", expanded=True):
+        with st.expander("🏦 ATM Strike Writer & Buyer Matrix (Put/Call Writers & Buyers)", expanded=True):
+            s_dom = sig.get("strike_dominance") or {}
+            if s_dom.get("summary"):
+                st.write(f"**ATM Conviction:** {s_dom['summary']}")
+            dom_tbl = s_dom.get("table")
+            if isinstance(dom_tbl, pd.DataFrame) and not dom_tbl.empty:
+                st.dataframe(dom_tbl, use_container_width=True, hide_index=True)
+
+        with st.expander("📋 Signal Gate Reasons & 3+3 ATM OI Buildup Breakdown", expanded=False):
             for r in sig.get("reasons", []):
                 st.write("• " + str(r))
             six_tbl = oi_box.get("six_table")
