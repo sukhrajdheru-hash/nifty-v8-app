@@ -801,122 +801,83 @@ def signal_engine(
 
 
 def candidate_picker(
-    chain: pd.DataFrame,
-    spot: float,
-    side: str,
-    lot_size: int,
-    risk_budget: float,
-    max_spread: float,
-    underlying_stop: Optional[float] = None,
-    underlying_target: Optional[float] = None,
-    underlying_entry: Optional[float] = None,
-    now_dt: Optional[datetime] = None,
+    chain: pd.DataFrame, spot: float, side: str, lot_size: Optional[int],
+    risk_budget: float, max_spread: float,
+    underlying_stop: Optional[float] = None, underlying_target: Optional[float] = None,
+    underlying_entry: Optional[float] = None, now_dt: Optional[datetime] = None,
 ) -> Optional[dict]:
-    """
-    Picks the EXACT ATM Strike (nearest 50-pt strike to Spot, Delta ~0.48-0.55) so that
-    as soon as NIFTY moves in your favour, the contract immediately becomes In-The-Money (ITM)
-    with maximum Delta acceleration and minimal Theta decay. Never picks far OTM strikes.
-    """
-    if chain is None or chain.empty or not finite(spot) or int(lot_size) <= 0:
+    """Fail-closed buyer selector. Requires real Bid/Ask and rejects one-lot risk above budget."""
+    if chain is None or chain.empty or not finite(spot) or side not in ("CE", "PE"):
         return None
     if underlying_stop is None or underlying_target is None or underlying_entry is None:
         return None
-
-    x = chain[(chain["option_type"] == side) & (chain["ltp"] >= 10.0) & (chain["oi"] > 0)].copy()
-    if x.empty:
+    required = ["strike", "ltp", "oi", "bid_price", "ask_price", "instrument_key"]
+    if any(c not in chain.columns for c in required):
         return None
-
-    x["bid_eff"] = np.where((x["bid_price"].notna()) & (x["bid_price"] > 0), x["bid_price"], x["ltp"])
-    x["ask_eff"] = np.where((x["ask_price"].notna()) & (x["ask_price"] >= x["bid_eff"]) & (x["ask_price"] > 0), x["ask_price"], x["ltp"])
-    x["spread_pct"] = np.where(
-        (x["bid_price"].notna()) & (x["bid_price"] > 0) & (x["ask_price"].notna()) & (x["ask_price"] >= x["bid_price"]),
-        (x["ask_price"] - x["bid_price"]) / ((x["ask_price"] + x["bid_price"]) / 2.0) * 100.0,
-        0.0,
-    )
-
-    # Strictly restrict to Exact ATM or 1-step ITM (within 60 points of Spot) so it converts to ITM immediately!
+    x = chain[chain["option_type"].astype(str).eq(side)].copy()
+    for c in ["strike", "ltp", "oi", "bid_price", "ask_price", "delta", "theta", "volume", "bid_qty", "ask_qty"]:
+        if c in x.columns: x[c] = pd.to_numeric(x[c], errors="coerce")
+    x = x[x["strike"].notna() & x["ltp"].gt(0) & x["oi"].gt(0)
+          & x["bid_price"].gt(0) & x["ask_price"].gt(0) & x["ask_price"].ge(x["bid_price"])].copy()
+    if x.empty: return None
+    mid = (x["ask_price"] + x["bid_price"]) / 2.0
+    x["spread_pct"] = (x["ask_price"] - x["bid_price"]) / mid * 100.0
+    x = x[x["spread_pct"].le(float(max_spread))].copy()
+    if x.empty: return None
+    if "bid_qty" in x.columns and "ask_qty" in x.columns:
+        x = x[(x["bid_qty"].fillna(0) > 0) & (x["ask_qty"].fillna(0) > 0)].copy()
+    if x.empty: return None
     if side == "CE":
-        near = x[x["strike"].between(spot - 60.0, spot + 35.0)].copy()
+        near = x[x["strike"].between(float(spot)-60.0, float(spot)+35.0)].copy()
     else:
-        near = x[x["strike"].between(spot - 35.0, spot + 60.0)].copy()
-
-    if near.empty:
-        near = x[x["strike"].sub(spot).abs() <= 100.0].copy()
-    if near.empty:
-        near = x.copy()
-
-    if "delta" in near.columns and near["delta"].notna().any() and (near["delta"].abs() > 0).any():
-        near["delta_abs"] = near["delta"].abs()
-    else:
-        near["delta_abs"] = 0.50
-
+        near = x[x["strike"].between(float(spot)-35.0, float(spot)+60.0)].copy()
+    if near.empty or "delta" not in near.columns: return None
+    near["delta_abs"] = pd.to_numeric(near["delta"], errors="coerce").abs()
+    near = near[near["delta_abs"].between(0.25, 0.80)].copy()
+    if near.empty: return None
+    near["atm_distance"] = (near["strike"] - float(spot)).abs()
+    near = near.sort_values(["atm_distance", "spread_pct", "oi"], ascending=[True, True, False])
     ref_now = now_dt or datetime.now(IST)
-    near["atm_distance"] = near["strike"].sub(spot).abs()
-    # Sort strictly by closest to Exact ATM first (never jumping to +100 OTM!)
-    near = near.sort_values(["atm_distance", "oi"], ascending=[True, False])
-
-    selected_row = None
-    for _, r in near.iterrows():
-        entry_tmp = float(r["ask_eff"])
-        if str(r.get("expiry", "")) == ref_now.date().isoformat() and ref_now.time() >= dt_time(14, 0):
-            if "theta" in r and finite(r["theta"]) and entry_tmp > 0 and (abs(float(r["theta"])) / entry_tmp) > 0.08:
+    selected = None
+    for _, row in near.iterrows():
+        ask = float(row["ask_price"])
+        if str(row.get("expiry", "")) == ref_now.date().isoformat() and ref_now.time() >= dt_time(13, 30):
+            if finite(row.get("theta")) and ask > 0 and abs(float(row["theta"])) / ask > 0.08:
                 continue
-        selected_row = r
+        selected = row
         break
-
-    if selected_row is None:
-        selected_row = near.iloc[0]
-
-    r = selected_row
-    strike_val = float(r["strike"])
-    entry = float(r["ask_eff"])
-    delta_abs = float(r["delta_abs"]) if finite(r["delta_abs"]) and float(r["delta_abs"]) > 0 else 0.50
-
-    # Calculate exact points needed for this ATM option to become In-The-Money (ITM)
+    if selected is None: return None
+    r = selected
+    actual_lot = int(r.get("lot_size") or (lot_size or 0))
+    if actual_lot <= 0: return None
+    entry, delta_abs, strike_val = float(r["ask_price"]), float(r["delta_abs"]), float(r["strike"])
     if side == "CE":
-        pts_to_itm = max(0.0, round(strike_val - spot, 1))
-        moneyness = "ALREADY ITM" if spot > strike_val else f"ATM (+{pts_to_itm:.0f} pts to ITM)"
+        pts_to_itm = max(0.0, round(strike_val-float(spot), 1))
+        moneyness = "ALREADY ITM" if float(spot) > strike_val else f"ATM/OTM ({pts_to_itm:.0f} pts to ITM)"
     else:
-        pts_to_itm = max(0.0, round(spot - strike_val, 1))
-        moneyness = "ALREADY ITM" if spot < strike_val else f"ATM (-{pts_to_itm:.0f} pts to ITM)"
-
-    stop_distance = abs(float(underlying_entry) - float(underlying_stop)) * delta_abs
-    target_distance = abs(float(underlying_target) - float(underlying_entry)) * delta_abs
-    stop = max(round(entry * 0.75, 2), round(entry - stop_distance, 2))
-    if stop >= entry:
-        stop = round(entry - max(4.0, entry * 0.10), 2)
-    target = round(entry + max(target_distance, (entry - stop) * 1.8), 2)
-
-    sl_pts = round(entry - stop, 2)
-    tgt_pts = round(target - entry, 2)
-    per_lot = round(sl_pts * int(lot_size), 2)
-    reward_per_lot = round(tgt_pts * int(lot_size), 2)
-    within_budget = (per_lot > 0) and (per_lot <= float(risk_budget))
-    lots = max(1, int(float(risk_budget) // per_lot)) if within_budget else 1
-
+        pts_to_itm = max(0.0, round(float(spot)-strike_val, 1))
+        moneyness = "ALREADY ITM" if float(spot) < strike_val else f"ATM/OTM ({pts_to_itm:.0f} pts to ITM)"
+    stop_distance = abs(float(underlying_entry)-float(underlying_stop))*delta_abs
+    target_distance = abs(float(underlying_target)-float(underlying_entry))*delta_abs
+    stop = round(max(0.05, entry-stop_distance), 2)
+    target = round(entry+target_distance, 2)
+    if stop >= entry or target <= entry: return None
+    sl_pts, tgt_pts = round(entry-stop, 2), round(target-entry, 2)
+    per_lot = round(sl_pts*actual_lot, 2)
+    reward_per_lot = round(tgt_pts*actual_lot, 2)
+    if per_lot <= 0 or per_lot > float(risk_budget): return None
+    lots = int(float(risk_budget)//per_lot)
+    if lots < 1: return None
     out = {k: (None if pd.isna(v) else v) for k, v in r.to_dict().items()}
     out.update({
-        "instrument_key": str(r.get("instrument_key") or f"NIFTY_{r.get('expiry', '')}_{int(strike_val)}_{side}"),
-        "entry_reference": round(entry, 2),
-        "stop_reference": round(stop, 2),
-        "target_reference": round(target, 2),
-        "sl_points": sl_pts,
-        "target_points": tgt_pts,
-        "moneyness_label": moneyness,
-        "pts_to_itm": pts_to_itm,
-        "lot_size": int(lot_size),
-        "recommended_lots": int(lots),
-        "recommended_qty": int(lots * int(lot_size)),
-        "risk_per_lot_est": per_lot,
-        "reward_per_lot_est": reward_per_lot,
-        "total_risk_est": round(per_lot * lots, 2),
-        "within_risk_budget": bool(within_budget),
-        "risk_note": (
-            "OK (Within Risk Budget)"
-            if within_budget
-            else f"1-Lot ATR Risk is ₹{per_lot:.0f} (above your ₹{float(risk_budget):.0f} Sidebar limit)"
-        ),
-        "method": "Exact ATM-to-ITM Strike + Delta-scaled ATR SL/Target",
+        "instrument_key": str(r["instrument_key"]), "entry_reference": round(entry,2),
+        "stop_reference": stop, "target_reference": target, "sl_points": sl_pts,
+        "target_points": tgt_pts, "moneyness_label": moneyness, "pts_to_itm": pts_to_itm,
+        "lot_size": actual_lot, "recommended_lots": lots, "recommended_qty": lots*actual_lot,
+        "risk_per_lot_est": per_lot, "reward_per_lot_est": reward_per_lot,
+        "total_risk_est": round(per_lot*lots,2), "within_risk_budget": True,
+        "risk_note": "Gross premium risk estimate only; charges, slippage, gaps, gamma and IV changes are not fully captured.",
+        "method": "Executable Ask entry + delta-scaled underlying invalidation estimate; not a guaranteed stop fill",
     })
     return out
 

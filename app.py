@@ -535,11 +535,12 @@ from upstox_oauth_ws import (
     build_oauth_login_url,
     compute_upstox_token_expiry,
     exchange_oauth_code_for_token,
+    validate_oauth_state,
     send_telegram_alert,
     token_remaining_minutes,
 )
 
-APP_VERSION = "9.3.0-PRO"
+APP_VERSION = "9.4.1-PRO"
 IST = ZoneInfo("Asia/Kolkata")
 DATA_DIR = Path("data")
 DATA_DIR.mkdir(exist_ok=True)
@@ -894,6 +895,7 @@ def run_full_signal_evaluation(
         wanted_side = "CE" if sig["decision"] == "BUY CALL" else "PE"
         matching = [c for c in contracts if str(c.get("instrument_type")).upper() == wanted_side]
         lot_sz = int(matching[0].get("lot_size", 0)) if matching else 0
+        pick =     chain_df["lot_size"] = chain_df["instrument_key"].map(lambda k: int(_c_by_k.get(str(k), {}).get("lot_size") or 0))
         pick = candidate_picker(
             chain_df,
             spot_now,
@@ -947,7 +949,7 @@ if "code" in qp and qp.get("code"):
     api_secret = _secret("UPSTOX_API_SECRET", st.session_state.get("oauth_api_secret", ""))
     redirect_uri = _secret("UPSTOX_REDIRECT_URI", st.session_state.get("oauth_redirect_uri", ""))
 
-    if expected_state and returned_state and expected_state != returned_state:
+    if expected_state and returned_state and not validate_oauth_state(returned_state, expected_state):
         st.error("OAuth state mismatch detected; login aborted for security.")
     elif api_key and api_secret and redirect_uri:
         try:
@@ -1192,6 +1194,11 @@ with tabs[0]:
         # Auto-Picked Contract & 1-Click Paper Trade Execution
         auto_pick = st.session_state.get("auto_pick")
         locked_meta = st.session_state.get("locked_signal")
+        if dec in ("BUY CALL", "BUY PUT") and not auto_pick:
+            st.warning(
+                f"Signal is **{dec}**, but no contract passed strict Bid/Ask quote, spread (`<={max_spread}%`), "
+                f"or 1-lot gross risk (`<=₹{float(risk_budget):.0f}`) checks. Adjust spread/risk in Sidebar if needed."
+            )
         if auto_pick:
             within_b = auto_pick.get("within_risk_budget", True)
             lock_tag = f" | 🔒 Locked @ {locked_meta['locked_at_ist']}" if locked_meta else ""

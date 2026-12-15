@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import ssl
 import struct
 import threading
 import time
@@ -87,6 +88,11 @@ def build_oauth_login_url(client_id: str, redirect_uri: str, state: Optional[str
         "state": st_val,
     })
     return f"{BASE_URL}/v2/login/authorization/dialog?{query}", st_val
+
+
+def validate_oauth_state(returned_state: str, expected_state: str) -> bool:
+    import hmac
+    return bool(returned_state and expected_state and hmac.compare_digest(str(returned_state), str(expected_state)))
 
 
 def exchange_oauth_code_for_token(
@@ -210,44 +216,46 @@ def _as_double(raw: Any) -> Optional[float]:
 
 def decode_upstox_v3_frame(frame: bytes | str) -> dict[str, dict]:
     """
-    Decodes an Upstox V3 WebSocket frame (either JSON string or binary Protobuf FeedResponse)
-    into a normalized dict keyed by instrument_key:
-    {instrument_key: {ltp, ltt_ms, ltq, cp, bid_price, ask_price, bid_qty, ask_qty, oi, volume, delta, iv}}
+    Decode Upstox MarketDataFeedV3.proto FeedResponse.
+    MarketFullFeed: ltpc=1, marketLevel=2, optionGreeks=3, marketOHLC=4,
+                    atp=5, vtt=6, oi=7, iv=8.
+    Quote: bidQ=1, bidP=2, askQ=3, askP=4.
+    FirstLevelWithGreeks: ltpc=1, firstDepth=2, optionGreeks=3, vtt=4, oi=5, iv=6.
     """
     out: dict[str, dict] = {}
     if isinstance(frame, str):
         payload = json.loads(frame)
-        feeds = payload.get("feeds") or {}
-        for ikey, node in feeds.items():
+        for ikey, node in (payload.get("feeds") or {}).items():
             if not isinstance(node, dict):
                 continue
-            ltpc = node.get("ltpc") or ((node.get("fullFeed") or {}).get("marketFF") or {}).get("ltpc") or ((node.get("fullFeed") or {}).get("indexFF") or {}).get("ltpc") or {}
-            mff = (node.get("fullFeed") or {}).get("marketFF") or {}
-            depth_quotes = ((mff.get("marketLevel") or {}).get("bidAskQuote")) or []
-            top_q = depth_quotes[0] if depth_quotes else {}
-            greeks = mff.get("optionGreeks") or {}
+            full = node.get("fullFeed") or {}
+            mff, iff = full.get("marketFF") or {}, full.get("indexFF") or {}
+            first = node.get("firstLevelWithGreeks") or {}
+            ltpc = node.get("ltpc") or mff.get("ltpc") or iff.get("ltpc") or first.get("ltpc") or {}
+            depth = ((mff.get("marketLevel") or {}).get("bidAskQuote") or [])
+            if not depth and first.get("firstDepth"):
+                depth = [first["firstDepth"]]
+            q = depth[0] if depth else {}
+            greeks = mff.get("optionGreeks") or first.get("optionGreeks") or {}
             out[ikey] = {
-                "instrument_key": ikey,
-                "ltp": float(ltpc.get("ltp") or 0.0),
-                "ltt_ms": int(ltpc.get("ltt") or 0),
-                "ltq": int(ltpc.get("ltq") or 0),
+                "instrument_key": ikey, "ltp": float(ltpc.get("ltp") or 0.0),
+                "ltt_ms": int(ltpc.get("ltt") or 0), "ltq": int(ltpc.get("ltq") or 0),
                 "cp": float(ltpc.get("cp") or 0.0),
-                "bid_price": float(top_q.get("bidP") or 0.0),
-                "ask_price": float(top_q.get("askP") or 0.0),
-                "bid_qty": int(top_q.get("bidQ") or 0),
-                "ask_qty": int(top_q.get("askQ") or 0),
+                "bid_price": float(q.get("bidP", q.get("bp", 0)) or 0.0),
+                "ask_price": float(q.get("askP", q.get("ap", 0)) or 0.0),
+                "bid_qty": int(q.get("bidQ") or 0), "ask_qty": int(q.get("askQ") or 0),
                 "atp": float(mff.get("atp") or 0.0),
-                "oi": float(mff.get("oi") or 0.0),
-                "volume": int(mff.get("vtt") or 0),
+                "oi": float(mff.get("oi", first.get("oi", 0)) or 0.0),
+                "volume": int(mff.get("vtt", first.get("vtt", 0)) or 0),
                 "delta": float(greeks.get("delta") or 0.0),
-                "iv": float(mff.get("iv") or 0.0),
+                "theta": float(greeks.get("theta") or 0.0),
+                "iv": float(mff.get("iv", first.get("iv", 0)) or 0.0),
+                "provider_current_ts_ms": int(payload.get("currentTs") or 0),
             }
         return out
 
     if not isinstance(frame, (bytes, bytearray)) or not frame:
         return out
-
-    # Binary Protobuf wire decoding of FeedResponse (field 2 = map<string, Feed> entries)
     top = _parse_proto_fields(bytes(frame))
     for entry_bytes in top.get(2, []):
         if not isinstance(entry_bytes, bytes):
@@ -255,76 +263,62 @@ def decode_upstox_v3_frame(frame: bytes | str) -> dict[str, dict]:
         kv = _parse_proto_fields(entry_bytes)
         if 1 not in kv or 2 not in kv:
             continue
-        ikey = kv[1][0].decode("utf-8", errors="ignore")
+        ikey = kv[1][0].decode("utf-8", errors="strict")
         feed_msg = _parse_proto_fields(kv[2][0])
-
         ltpc_bytes = None
         mff_msg = None
-        if 1 in feed_msg:  # Feed.ltpc
+        first_msg = None
+        if 1 in feed_msg:
             ltpc_bytes = feed_msg[1][0]
-        elif 2 in feed_msg:  # Feed.fullFeed
+        elif 2 in feed_msg:
             ff_msg = _parse_proto_fields(feed_msg[2][0])
-            if 1 in ff_msg:  # FullFeed.marketFF
+            if 1 in ff_msg:
                 mff_msg = _parse_proto_fields(ff_msg[1][0])
                 ltpc_bytes = (mff_msg.get(1) or [None])[0]
-            elif 2 in ff_msg:  # FullFeed.indexFF
+            elif 2 in ff_msg:
                 iff_msg = _parse_proto_fields(ff_msg[2][0])
                 ltpc_bytes = (iff_msg.get(1) or [None])[0]
+        elif 3 in feed_msg:
+            first_msg = _parse_proto_fields(feed_msg[3][0])
+            ltpc_bytes = (first_msg.get(1) or [None])[0]
 
-        tick: dict[str, Any] = {
-            "instrument_key": ikey,
-            "ltp": 0.0,
-            "ltt_ms": 0,
-            "ltq": 0,
-            "cp": 0.0,
-            "bid_price": 0.0,
-            "ask_price": 0.0,
-            "bid_qty": 0,
-            "ask_qty": 0,
-            "atp": 0.0,
-            "oi": 0.0,
-            "volume": 0,
-            "delta": 0.0,
-            "iv": 0.0,
-        }
+        tick = {"instrument_key": ikey, "ltp": 0.0, "ltt_ms": 0, "ltq": 0, "cp": 0.0,
+                "bid_price": 0.0, "ask_price": 0.0, "bid_qty": 0, "ask_qty": 0,
+                "atp": 0.0, "oi": 0.0, "volume": 0, "delta": 0.0, "theta": 0.0, "iv": 0.0}
         if isinstance(ltpc_bytes, bytes):
             lf = _parse_proto_fields(ltpc_bytes)
-            if 1 in lf:
-                tick["ltp"] = _as_double(lf[1][0]) or 0.0
-            if 2 in lf and isinstance(lf[2][0], int):
-                tick["ltt_ms"] = int(lf[2][0])
-            if 3 in lf and isinstance(lf[3][0], int):
-                tick["ltq"] = int(lf[3][0])
-            if 4 in lf:
-                tick["cp"] = _as_double(lf[4][0]) or 0.0
+            if 1 in lf: tick["ltp"] = _as_double(lf[1][0]) or 0.0
+            if 2 in lf and isinstance(lf[2][0], int): tick["ltt_ms"] = int(lf[2][0])
+            if 3 in lf and isinstance(lf[3][0], int): tick["ltq"] = int(lf[3][0])
+            if 4 in lf: tick["cp"] = _as_double(lf[4][0]) or 0.0
 
+        quote_msg = None
+        greeks_msg = None
         if mff_msg is not None:
-            # MarketFullFeed: 2=marketLevel, 3=optionGreeks, 5=oi, 7=iv, 8=vtt
             if 2 in mff_msg and isinstance(mff_msg[2][0], bytes):
                 ml = _parse_proto_fields(mff_msg[2][0])
-                if 1 in ml and isinstance(ml[1][0], bytes):
-                    q0 = _parse_proto_fields(ml[1][0])
-                    if 1 in q0 and isinstance(q0[1][0], int):
-                        tick["bid_qty"] = int(q0[1][0])
-                    if 2 in q0:
-                        tick["bid_price"] = _as_double(q0[2][0]) or 0.0
-                    if 4 in q0 and isinstance(q0[4][0], int):
-                        tick["ask_qty"] = int(q0[4][0])
-                    if 5 in q0:
-                        tick["ask_price"] = _as_double(q0[5][0]) or 0.0
-            if 3 in mff_msg and isinstance(mff_msg[3][0], bytes):
-                og = _parse_proto_fields(mff_msg[3][0])
-                if 1 in og:
-                    tick["delta"] = _as_double(og[1][0]) or 0.0
-            if 4 in mff_msg:
-                tick["atp"] = _as_double(mff_msg[4][0]) or 0.0
-            if 5 in mff_msg:
-                tick["oi"] = _as_double(mff_msg[5][0]) or 0.0
-            if 7 in mff_msg:
-                tick["iv"] = _as_double(mff_msg[7][0]) or 0.0
-            if 8 in mff_msg and isinstance(mff_msg[8][0], int):
-                tick["volume"] = int(mff_msg[8][0])
-
+                quote_msg = (ml.get(1) or [None])[0]
+            greeks_msg = (mff_msg.get(3) or [None])[0]
+            if 5 in mff_msg: tick["atp"] = _as_double(mff_msg[5][0]) or 0.0
+            if 6 in mff_msg and isinstance(mff_msg[6][0], int): tick["volume"] = int(mff_msg[6][0])
+            if 7 in mff_msg: tick["oi"] = _as_double(mff_msg[7][0]) or 0.0
+            if 8 in mff_msg: tick["iv"] = _as_double(mff_msg[8][0]) or 0.0
+        elif first_msg is not None:
+            quote_msg = (first_msg.get(2) or [None])[0]
+            greeks_msg = (first_msg.get(3) or [None])[0]
+            if 4 in first_msg and isinstance(first_msg[4][0], int): tick["volume"] = int(first_msg[4][0])
+            if 5 in first_msg: tick["oi"] = _as_double(first_msg[5][0]) or 0.0
+            if 6 in first_msg: tick["iv"] = _as_double(first_msg[6][0]) or 0.0
+        if isinstance(quote_msg, bytes):
+            q = _parse_proto_fields(quote_msg)
+            if 1 in q and isinstance(q[1][0], int): tick["bid_qty"] = int(q[1][0])
+            if 2 in q: tick["bid_price"] = _as_double(q[2][0]) or 0.0
+            if 3 in q and isinstance(q[3][0], int): tick["ask_qty"] = int(q[3][0])
+            if 4 in q: tick["ask_price"] = _as_double(q[4][0]) or 0.0
+        if isinstance(greeks_msg, bytes):
+            g = _parse_proto_fields(greeks_msg)
+            if 1 in g: tick["delta"] = _as_double(g[1][0]) or 0.0
+            if 2 in g: tick["theta"] = _as_double(g[2][0]) or 0.0
         out[ikey] = tick
     return out
 
@@ -333,133 +327,114 @@ def decode_upstox_v3_frame(frame: bytes | str) -> dict[str, dict]:
 # Upstox Market Data Feed V3 Live WebSocket Streamer
 # ------------------------------------------------------------------------------
 class UpstoxWebSocketV3Manager:
-    """
-    Thread-safe live WebSocket V3 manager for Upstox Market Data Feed V3.
-    Fetches one-time authorized wss:// redirect URI, subscribes in 'full' mode,
-    decodes ticks in real time, and exposes latest quotes & tick counts to Streamlit.
-    """
-
+    """Read-only WebSocket V3 client with fresh authorization on reconnect."""
     def __init__(self):
         self._lock = threading.Lock()
-        self._thread: Optional[threading.Thread] = None
-        self._ws_app: Any = None
+        self._thread = None
+        self._ws_app = None
         self._stop_event = threading.Event()
         self._status = "DISCONNECTED"
         self._last_error = ""
         self._ticks_received = 0
-        self._last_tick_utc: Optional[str] = None
-        self._latest_ticks: dict[str, dict] = {}
-        self._subscribed_keys: list[str] = []
-        self._on_tick_callback: Optional[Callable[[dict], None]] = None
+        self._last_tick_utc = None
+        self._latest_ticks = {}
+        self._subscribed_keys = []
+        self._on_tick_callback = None
 
-    def status_snapshot(self) -> dict:
+    def status_snapshot(self):
         with self._lock:
-            return {
-                "status": self._status,
-                "last_error": self._last_error,
-                "ticks_received": self._ticks_received,
-                "last_tick_utc": self._last_tick_utc,
-                "subscribed_keys": list(self._subscribed_keys),
-                "instruments_live": len(self._latest_ticks),
-            }
+            return {"status": self._status, "last_error": self._last_error,
+                    "ticks_received": self._ticks_received, "last_tick_utc": self._last_tick_utc,
+                    "subscribed_keys": list(self._subscribed_keys),
+                    "instruments_live": len(self._latest_ticks)}
 
-    def get_latest_ticks(self) -> dict[str, dict]:
+    def get_latest_ticks(self):
         with self._lock:
             return {k: dict(v) for k, v in self._latest_ticks.items()}
 
-    def start(
-        self,
-        access_token: str,
-        instrument_keys: list[str],
-        mode: str = "full",
-        on_tick: Optional[Callable[[dict], None]] = None,
-    ):
+    def start(self, access_token, instrument_keys, mode="full", on_tick=None):
         self.stop()
-        keys = [k.strip() for k in instrument_keys if k and k.strip()]
+        keys = list(dict.fromkeys(k.strip() for k in instrument_keys if k and k.strip()))
         if not keys:
-            raise ValueError("At least one instrument key is required for WebSocket V3.")
-
+            raise ValueError("At least one instrument key is required.")
         try:
-            import websocket  # websocket-client
+            import websocket
         except ImportError as exc:
-            raise RuntimeError("websocket-client package is not installed. Run: pip install websocket-client") from exc
-
-        client = ReadOnlyUpstox(access_token)
-        auth_payload = client.get("/v3/feed/market-data-feed/authorize")
-        wss_url = ((auth_payload.get("data") or {}).get("authorized_redirect_uri")) or ((auth_payload.get("data") or {}).get("authorizedRedirectUri"))
-        if not wss_url or not str(wss_url).startswith("wss://"):
-            raise RuntimeError("Upstox V3 authorize did not return a valid wss:// URL.")
-
+            raise RuntimeError("Install websocket-client before starting WebSocket V3.") from exc
         self._stop_event.clear()
         self._on_tick_callback = on_tick
         with self._lock:
-            self._status = "CONNECTING"
-            self._last_error = ""
+            self._status, self._last_error = "CONNECTING", ""
             self._subscribed_keys = keys
 
-        def _on_open(ws):
-            with self._lock:
-                self._status = "CONNECTED_STREAMING"
-            sub_msg = {
-                "guid": uuid.uuid4().hex[:20],
-                "method": "sub",
-                "data": {"mode": mode, "instrumentKeys": keys},
-            }
-            ws.send(json.dumps(sub_msg).encode("utf-8"))
-
-        def _on_message(ws, message):
-            try:
-                decoded = decode_upstox_v3_frame(message)
-                if not decoded:
-                    return
-                now_iso = pd.Timestamp.now(tz="UTC").isoformat()
-                with self._lock:
-                    for ikey, tick in decoded.items():
-                        tick["received_utc"] = now_iso
-                        self._latest_ticks[ikey] = tick
-                        self._ticks_received += 1
-                    self._last_tick_utc = now_iso
-                if self._on_tick_callback is not None:
-                    for tick in decoded.values():
-                        self._on_tick_callback(tick)
-            except Exception as exc:
-                with self._lock:
-                    self._last_error = f"Decode warning: {str(exc)[:120]}"
-
-        def _on_error(ws, error):
-            with self._lock:
-                self._last_error = str(error)[:180]
-                if self._status != "STOPPED":
-                    self._status = "ERROR"
-
-        def _on_close(ws, close_status_code, close_msg):
-            with self._lock:
-                if self._stop_event.is_set():
-                    self._status = "STOPPED"
-                else:
-                    self._status = f"CLOSED ({close_status_code})"
-
         def _runner():
-            ws_app = websocket.WebSocketApp(
-                wss_url,
-                on_open=_on_open,
-                on_message=_on_message,
-                on_error=_on_error,
-                on_close=_on_close,
-            )
-            self._ws_app = ws_app
-            ws_app.run_forever(ping_interval=20, ping_timeout=10, reconnect=5)
+            delay = 1.0
+            while not self._stop_event.is_set():
+                try:
+                    auth = ReadOnlyUpstox(access_token).get("/v3/feed/market-data-feed/authorize")
+                    wss_url = (auth.get("data") or {}).get("authorized_redirect_uri")
+                    if not wss_url or not str(wss_url).startswith("wss://"):
+                        raise RuntimeError("Invalid V3 authorized_redirect_uri.")
+                    def _on_open(ws):
+                        with self._lock:
+                            self._status, self._last_error = "CONNECTED_STREAMING", ""
+                        msg = {"guid": uuid.uuid4().hex, "method": "sub",
+                               "data": {"mode": mode, "instrumentKeys": keys}}
+                        ws.send(json.dumps(msg).encode("utf-8"))
+                    def _on_message(ws, message):
+                        try:
+                            decoded = decode_upstox_v3_frame(message)
+                            if not decoded:
+                                return
+                            received = pd.Timestamp.now(tz="UTC").isoformat()
+                            with self._lock:
+                                for ikey, tick in decoded.items():
+                                    tick["received_utc"] = received
+                                    self._latest_ticks[ikey] = tick
+                                    self._ticks_received += 1
+                                self._last_tick_utc = received
+                            if self._on_tick_callback:
+                                for tick in decoded.values():
+                                    self._on_tick_callback(dict(tick))
+                        except Exception as exc:
+                            with self._lock:
+                                self._last_error = f"Decode error: {str(exc)[:160]}"
+                    def _on_error(ws, error):
+                        with self._lock:
+                            self._last_error = str(error)[:180]
+                            if not self._stop_event.is_set():
+                                self._status = "ERROR"
+                    def _on_close(ws, code, message):
+                        with self._lock:
+                            self._status = "STOPPED" if self._stop_event.is_set() else f"RECONNECTING ({code})"
+                    app = websocket.WebSocketApp(wss_url, on_open=_on_open, on_message=_on_message,
+                                                 on_error=_on_error, on_close=_on_close)
+                    self._ws_app = app
+                    app.run_forever(ping_interval=20, ping_timeout=10,
+                                    sslopt={"cert_reqs": ssl.CERT_REQUIRED, "check_hostname": True})
+                    delay = 1.0
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error = str(exc)[:180]
+                        self._status = "RECONNECTING"
+                if not self._stop_event.is_set():
+                    self._stop_event.wait(delay)
+                    delay = min(delay * 2.0, 30.0)
+            with self._lock:
+                self._status = "STOPPED"
 
         self._thread = threading.Thread(target=_runner, name="upstox-ws-v3", daemon=True)
         self._thread.start()
 
     def stop(self):
         self._stop_event.set()
-        if self._ws_app is not None:
-            try:
-                self._ws_app.close()
-            except Exception:
-                pass
+        app = self._ws_app
+        if app is not None:
+            try: app.close()
+            except Exception: pass
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
         with self._lock:
             self._status = "STOPPED"
 
@@ -480,3 +455,17 @@ def send_telegram_alert(bot_token: str, chat_id: str, message: str) -> tuple[boo
         return (True, "Sent") if resp.status_code == 200 else (False, f"HTTP {resp.status_code}")
     except Exception as exc:
         return False, str(exc)[:80]
+
+
+def validate_tick_freshness(tick: Optional[dict], max_age_seconds: int = 15) -> tuple[bool, str]:
+    if not isinstance(tick, dict):
+        return False, "No WebSocket tick received."
+    received = pd.to_datetime(tick.get("received_utc"), utc=True, errors="coerce")
+    if pd.isna(received):
+        return False, "Tick receive timestamp missing."
+    age = (pd.Timestamp.now(tz="UTC") - received).total_seconds()
+    if age < -2 or age > int(max_age_seconds):
+        return False, f"Tick stale/future: age={age:.1f}s."
+    if not finite(tick.get("ltp")) or float(tick.get("ltp")) <= 0:
+        return False, "Tick LTP invalid."
+    return True, f"Fresh ({age:.1f}s)"
