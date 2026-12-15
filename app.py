@@ -711,14 +711,19 @@ with tabs[0]:
         # Auto-Picked Contract & 1-Click Paper Trade Execution
         auto_pick = st.session_state.get("auto_pick")
         if auto_pick:
+            within_b = auto_pick.get("within_risk_budget", True)
             st.info(
-                f"🎯 **Recommended Candidate:** `{int(auto_pick['strike'])} {auto_pick['option_type']}` | "
-                f"Entry Ask: `₹{auto_pick['entry_reference']}` | SL: `₹{auto_pick['stop_reference']}` | "
-                f"Target: `₹{auto_pick['target_reference']}` | Lots: `{auto_pick['recommended_lots']}` "
-                f"({auto_pick['recommended_qty']} qty) | Est Risk: `₹{auto_pick['total_risk_est']}`"
+                f"🎯 **BUY {int(auto_pick['strike'])} {auto_pick['option_type']}** (Expiry: `{auto_pick.get('expiry')}` | Δ `{auto_pick.get('delta', 0.5)}`)\n\n"
+                f"• **Entry Price:** `₹{auto_pick['entry_reference']}`\n"
+                f"• **Stop-Loss (SL):** `₹{auto_pick['stop_reference']}` (-`{auto_pick.get('sl_points', 0)}` pts)\n"
+                f"• **Target:** `₹{auto_pick['target_reference']}` (+`{auto_pick.get('target_points', 0)}` pts)\n"
+                f"• **1 Lot ({auto_pick['lot_size']} Qty):** Risk `₹{auto_pick.get('risk_per_lot_est', auto_pick['total_risk_est']):.0f}` | Reward `₹{auto_pick.get('reward_per_lot_est', 0):.0f}`"
             )
-            if st.button("⚡ Open Paper Trade from Recommended Candidate", type="primary"):
+            if not within_b:
+                st.warning(f"⚠️ {auto_pick.get('risk_note')} — Increase Max Risk Per Trade in Sidebar (`>>`) to `₹{int(auto_pick.get('risk_per_lot_est', 1000)) + 100}` to log this paper trade.")
+            if st.button("⚡ Open Paper Trade from Recommended Strike", type="primary", use_container_width=True):
                 try:
+                    eff_budget = max(float(risk_budget), float(auto_pick.get("risk_per_lot_est", risk_budget))) if not within_b else float(risk_budget)
                     tid = db.open_paper_trade(
                         expiry=str(auto_pick["expiry"]),
                         option_type=str(auto_pick["option_type"]),
@@ -727,7 +732,7 @@ with tabs[0]:
                         entry_price=float(auto_pick["entry_reference"]),
                         stop_price=float(auto_pick["stop_reference"]),
                         target_price=float(auto_pick["target_reference"]),
-                        risk_budget=float(risk_budget),
+                        risk_budget=eff_budget,
                         instrument_key=str(auto_pick["instrument_key"]),
                         notes="AUTO_V91_SIGNAL",
                     )

@@ -615,72 +615,102 @@ def candidate_picker(
     now_dt: Optional[datetime] = None,
 ) -> Optional[dict]:
     """
-    Selects optimal liquid option contract passing Bid-Ask spread, Delta (0.35-0.70),
-    expiry late-session Theta guard, and risk-budget constraints.
+    Selects optimal liquid ATM / 1-step ITM option contract for BUY CALL (CE) or BUY PUT (PE),
+    calculates exact Entry, ATR-Delta Stop-Loss, and Target, and flags whether 1-lot risk
+    fits inside `risk_budget` (never silently hiding the Strike/SL/Target when 1-lot risk > budget).
     """
     if chain is None or chain.empty or not finite(spot) or int(lot_size) <= 0:
         return None
     if underlying_stop is None or underlying_target is None or underlying_entry is None:
         return None
 
-    x = chain[(chain["option_type"] == side) & chain["bid_price"].notna() & chain["ask_price"].notna()].copy()
-    x = x[(x["bid_price"] > 0) & (x["ask_price"] >= x["bid_price"]) & (x["ltp"] >= 10.0) & (x["oi"] > 0) & x["instrument_key"].notna()]
+    x = chain[(chain["option_type"] == side) & (chain["ltp"] >= 10.0) & (chain["oi"] > 0)].copy()
     if x.empty:
         return None
 
-    x["spread_pct"] = (x["ask_price"] - x["bid_price"]) / ((x["ask_price"] + x["bid_price"]) / 2.0) * 100.0
-    x = x[(x["spread_pct"] <= float(max_spread)) & (x["strike"].sub(spot).abs() <= 250.0)]
-    if x.empty:
-        return None
+    x["bid_eff"] = np.where((x["bid_price"].notna()) & (x["bid_price"] > 0), x["bid_price"], x["ltp"])
+    x["ask_eff"] = np.where((x["ask_price"].notna()) & (x["ask_price"] >= x["bid_eff"]) & (x["ask_price"] > 0), x["ask_price"], x["ltp"])
+    x["spread_pct"] = np.where(
+        (x["bid_price"].notna()) & (x["bid_price"] > 0) & (x["ask_price"].notna()) & (x["ask_price"] >= x["bid_price"]),
+        (x["ask_price"] - x["bid_price"]) / ((x["ask_price"] + x["bid_price"]) / 2.0) * 100.0,
+        0.0,
+    )
 
-    if "delta" in x.columns and x["delta"].notna().any():
-        x["delta_abs"] = x["delta"].abs()
-        x = x[x["delta_abs"].between(0.35, 0.70)]
+    # Focus within ±250 pts of spot; relax spread only if zero strikes pass strict spread
+    near = x[x["strike"].sub(spot).abs() <= 250.0].copy()
+    if near.empty:
+        near = x.copy()
+
+    tight = near[near["spread_pct"] <= float(max_spread)].copy()
+    if not tight.empty:
+        near = tight
+
+    if "delta" in near.columns and near["delta"].notna().any() and (near["delta"].abs() > 0).any():
+        near["delta_abs"] = near["delta"].abs()
+        d_sub = near[near["delta_abs"].between(0.35, 0.70)].copy()
+        if not d_sub.empty:
+            near = d_sub
     else:
-        x["delta_abs"] = 0.50
-
-    if x.empty:
-        return None
+        near["delta_abs"] = 0.50
 
     ref_now = now_dt or datetime.now(IST)
-    x["atm_distance"] = x["strike"].sub(spot).abs()
-    x = x.sort_values(["spread_pct", "atm_distance"], ascending=[True, True])
+    near["atm_distance"] = near["strike"].sub(spot).abs()
+    # Prefer ATM / 1-step ITM (lowest atm_distance) with highest OI
+    near = near.sort_values(["atm_distance", "oi"], ascending=[True, False])
 
-    for _, r in x.iterrows():
-        entry = float(r["ask_price"])
-        delta_abs = float(r["delta_abs"]) if finite(r["delta_abs"]) and float(r["delta_abs"]) > 0 else 0.50
-
-        # Expiry late-session high Theta decay guard (after 14:00 IST on expiry day)
+    selected_row = None
+    for _, r in near.iterrows():
+        entry_tmp = float(r["ask_eff"])
         if str(r.get("expiry", "")) == ref_now.date().isoformat() and ref_now.time() >= dt_time(14, 0):
-            if "theta" in r and finite(r["theta"]) and (abs(float(r["theta"])) / entry) > 0.08:
+            if "theta" in r and finite(r["theta"]) and entry_tmp > 0 and (abs(float(r["theta"])) / entry_tmp) > 0.08:
                 continue
+        selected_row = r
+        break
 
-        stop_distance = abs(float(underlying_entry) - float(underlying_stop)) * delta_abs
-        target_distance = abs(float(underlying_target) - float(underlying_entry)) * delta_abs
-        stop = max(round(entry * 0.75, 2), round(entry - stop_distance, 2))
-        if stop >= entry:
-            stop = round(entry - max(4.0, entry * 0.10), 2)
-        target = round(entry + max(target_distance, (entry - stop) * 1.8), 2)
+    if selected_row is None:
+        selected_row = near.iloc[0]
 
-        per_lot = (entry - stop) * int(lot_size)
-        if per_lot <= 0 or per_lot > float(risk_budget):
-            continue
+    r = selected_row
+    entry = float(r["ask_eff"])
+    delta_abs = float(r["delta_abs"]) if finite(r["delta_abs"]) and float(r["delta_abs"]) > 0 else 0.50
 
-        lots = max(1, int(float(risk_budget) // per_lot))
-        out = {k: (None if pd.isna(v) else v) for k, v in r.to_dict().items()}
-        out.update({
-            "entry_reference": round(entry, 2),
-            "stop_reference": round(stop, 2),
-            "target_reference": round(target, 2),
-            "lot_size": int(lot_size),
-            "recommended_lots": int(lots),
-            "recommended_qty": int(lots * int(lot_size)),
-            "risk_per_lot_est": round(per_lot, 2),
-            "total_risk_est": round(per_lot * lots, 2),
-            "method": "Delta-scaled underlying ATR invalidation/target; validate with Bid/Ask replay",
-        })
-        return out
-    return None
+    stop_distance = abs(float(underlying_entry) - float(underlying_stop)) * delta_abs
+    target_distance = abs(float(underlying_target) - float(underlying_entry)) * delta_abs
+    stop = max(round(entry * 0.75, 2), round(entry - stop_distance, 2))
+    if stop >= entry:
+        stop = round(entry - max(4.0, entry * 0.10), 2)
+    target = round(entry + max(target_distance, (entry - stop) * 1.8), 2)
+
+    sl_pts = round(entry - stop, 2)
+    tgt_pts = round(target - entry, 2)
+    per_lot = round(sl_pts * int(lot_size), 2)
+    reward_per_lot = round(tgt_pts * int(lot_size), 2)
+    within_budget = (per_lot > 0) and (per_lot <= float(risk_budget))
+    lots = max(1, int(float(risk_budget) // per_lot)) if within_budget else 1
+
+    out = {k: (None if pd.isna(v) else v) for k, v in r.to_dict().items()}
+    out.update({
+        "instrument_key": str(r.get("instrument_key") or f"NIFTY_{r.get('expiry', '')}_{int(r['strike'])}_{side}"),
+        "entry_reference": round(entry, 2),
+        "stop_reference": round(stop, 2),
+        "target_reference": round(target, 2),
+        "sl_points": sl_pts,
+        "target_points": tgt_pts,
+        "lot_size": int(lot_size),
+        "recommended_lots": int(lots),
+        "recommended_qty": int(lots * int(lot_size)),
+        "risk_per_lot_est": per_lot,
+        "reward_per_lot_est": reward_per_lot,
+        "total_risk_est": round(per_lot * lots, 2),
+        "within_risk_budget": bool(within_budget),
+        "risk_note": (
+            "OK (Within Risk Budget)"
+            if within_budget
+            else f"1-Lot ATR Risk is ₹{per_lot:.0f} (above your ₹{float(risk_budget):.0f} Sidebar limit)"
+        ),
+        "method": "Delta-scaled underlying ATR invalidation/target; validate with Bid/Ask replay",
+    })
+    return out
 
 
 def compute_live_futures_vwap(
