@@ -11,6 +11,7 @@ Upgrades in V9.1 Live-Stream Edition:
 from __future__ import annotations
 
 import io
+import threading
 from datetime import date, datetime, timedelta, time as dt_time
 from pathlib import Path
 from urllib.parse import quote
@@ -954,6 +955,8 @@ def run_full_signal_evaluation(
 
 
 
+import threading as _th
+
 class BackgroundTelegramMonitor:
     """
     Runs a lightweight background daemon thread inside the Streamlit server process.
@@ -965,9 +968,10 @@ class BackgroundTelegramMonitor:
     """
 
     def __init__(self):
-        self._lock = threading.Lock()
+        import threading as _th
+        self._lock = _th.Lock()
         self._thread: Optional[threading.Thread] = None
-        self._stop_event = threading.Event()
+        self._stop_event = _th.Event()
         self._running = False
         self._last_check_ist = ""
         self._last_status = "STOPPED"
@@ -1165,7 +1169,7 @@ class BackgroundTelegramMonitor:
                 self._running = False
                 self._last_status = "STOPPED"
 
-        self._thread = threading.Thread(target=_worker, name="nifty-bg-tg-monitor", daemon=True)
+        self._thread = _th.Thread(target=_worker, name="nifty-bg-tg-monitor", daemon=True)
         self._thread.start()
 
     def stop(self):
