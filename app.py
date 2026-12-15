@@ -952,6 +952,234 @@ def run_full_signal_evaluation(
         st.session_state["auto_pick"] = None
 
 
+
+
+class BackgroundTelegramMonitor:
+    """
+    Runs a lightweight background daemon thread inside the Streamlit server process.
+    When enabled with an active Upstox token + Telegram credentials, it periodically
+    evaluates candles/OI/signals and syncs OPEN paper trades, sending Telegram alerts
+    even after the user locks their iPhone screen or switches away from the browser.
+    Note: Free/idle Streamlit Cloud containers may sleep after inactivity, and daily
+    Upstox tokens expire at 03:30 AM IST.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._running = False
+        self._last_check_ist = ""
+        self._last_status = "STOPPED"
+        self._last_error = ""
+        self._alerts_sent = 0
+        self._config: dict = {}
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "running": self._running,
+                "status": self._last_status,
+                "last_check_ist": self._last_check_ist,
+                "last_error": self._last_error,
+                "alerts_sent": self._alerts_sent,
+            }
+
+    def start_or_update(
+        self,
+        token: str,
+        underlying: str,
+        expiry_choice: str,
+        require_oi_gate: bool,
+        risk_budget: float,
+        max_spread: float,
+        tg_token: str,
+        tg_chat: str,
+        interval_sec: int = 60,
+        db_path: Path = Path("data/nifty_v90.db"),
+    ):
+        if not token or not tg_token or not tg_chat:
+            with self._lock:
+                self._last_error = "Upstox token, Telegram Bot Token, and Chat ID are all required."
+                self._last_status = "MISSING_CREDENTIALS"
+            return
+
+        with self._lock:
+            self._config = {
+                "token": token.strip(),
+                "underlying": underlying.strip(),
+                "expiry_choice": expiry_choice,
+                "require_oi_gate": bool(require_oi_gate),
+                "risk_budget": float(risk_budget),
+                "max_spread": float(max_spread),
+                "tg_token": tg_token.strip(),
+                "tg_chat": str(tg_chat).strip(),
+                "interval_sec": max(30, int(interval_sec)),
+                "db_path": Path(db_path),
+            }
+            if self._running and self._thread and self._thread.is_alive():
+                self._last_status = "RUNNING_BG_MONITOR"
+                self._last_error = ""
+                return
+            self._stop_event.clear()
+            self._running = True
+            self._last_status = "STARTING_BG_MONITOR"
+            self._last_error = ""
+
+        def _worker():
+            last_bar_seen = ""
+            last_tg_bucket = ""
+            prev_chain_bg = None
+            while not self._stop_event.is_set():
+                with self._lock:
+                    cfg = dict(self._config)
+                now_local = datetime.now(IST)
+                try:
+                    client_bg = ReadOnlyUpstox(cfg["token"])
+                    store_bg = PersistentStore(cfg["db_path"])
+                    ws_ticks_bg = ws_mgr.get_latest_ticks()
+
+                    # 1. Sync OPEN paper trades (Trailing SL & Auto-Target/SL alerts)
+                    sync_bg = store_bg.sync_open_trades_with_quotes(
+                        live_quotes=ws_ticks_bg,
+                        chain=None,
+                        charges_fn=lambda ikey, qty, en, ex: fetch_exact_charges(client_bg, ikey, qty, en, ex),
+                    )
+                    for ev in sync_bg.get("events", []):
+                        ok_e, _ = send_telegram_alert(
+                            cfg["tg_token"],
+                            cfg["tg_chat"],
+                            f"🔔 *NIFTY V9.4.1 Paper Trade Update*\n`{ev}`",
+                        )
+                        if ok_e:
+                            with self._lock:
+                                self._alerts_sent += 1
+
+                    # 2. Evaluate new completed 5m candle during NSE market hours
+                    if now_local.weekday() < 5 and dt_time(9, 15) <= now_local.time() <= dt_time(15, 35):
+                        c5_bg = fetch_combined_candles(client_bg, cfg["underlying"], interval=5, lookback_days=7)
+                        bar_ts = pd.to_datetime(c5_bg.iloc[-1]["timestamp"], utc=True).isoformat() if not c5_bg.empty else ""
+                        if bar_ts and bar_ts != last_bar_seen:
+                            c15_bg = fetch_combined_candles(client_bg, cfg["underlying"], interval=15, lookback_days=10)
+                            fut_m = resolve_nearest_nifty_future()
+                            fut_5m_bg = pd.DataFrame()
+                            if fut_m:
+                                try:
+                                    f_enc = quote(fut_m["instrument_key"], safe="")
+                                    raw_f1 = parse_candles(client_bg.get(f"/v3/historical-candle/intraday/{f_enc}/minutes/1"))
+                                    fut_5m_bg = resample_futures_oi(remove_incomplete_candle(raw_f1, 1), target_minutes=5)
+                                except Exception:
+                                    fut_5m_bg = pd.DataFrame()
+
+                            exp_dates_bg, all_c_bg = resolve_option_expiries(client_bg, cfg["underlying"])
+                            e_idx = 0 if "Current" in cfg["expiry_choice"] else (1 if "Next" in cfg["expiry_choice"] else 2)
+                            sel_exp = exp_dates_bg[min(e_idx, len(exp_dates_bg) - 1)]
+                            contracts_bg = [c for c in all_c_bg if str(c.get("expiry", "")).startswith(sel_exp)]
+                            chain_bg = load_chain(client_bg, cfg["underlying"], sel_exp)
+
+                            ind5_bg = indicators(c5_bg, futures_df=fut_5m_bg)
+                            try:
+                                from upstox_oauth_ws import validate_tick_freshness as _vtf_bg
+                            except ImportError:
+                                _vtf_bg = None
+
+                            vix_tick_bg = ws_ticks_bg.get("NSE_INDEX|India VIX")
+                            vix_val_bg = None
+                            if _vtf_bg and vix_tick_bg and _vtf_bg(vix_tick_bg, 30)[0]:
+                                vix_val_bg = float(vix_tick_bg["ltp"])
+
+                            if _vtf_bg and ws_ticks_bg and not chain_bg.empty:
+                                for idx_b, row_b in chain_bg.iterrows():
+                                    tk_b = ws_ticks_bg.get(str(row_b.get("instrument_key") or ""))
+                                    if tk_b and _vtf_bg(tk_b, 30)[0]:
+                                        for col_b, key_b in [
+                                            ("ltp", "ltp"), ("oi", "oi"), ("delta", "delta"), ("iv", "iv"),
+                                            ("bid_price", "bid_price"), ("ask_price", "ask_price"),
+                                            ("bid_qty", "bid_qty"), ("ask_qty", "ask_qty"),
+                                        ]:
+                                            val_b = tk_b.get(key_b)
+                                            if finite(val_b) and float(val_b) > 0:
+                                                chain_bg.at[idx_b, col_b] = float(val_b)
+
+                            sig_bg = signal_engine(
+                                c5_bg,
+                                c15_bg,
+                                chain=chain_bg,
+                                prev_chain=prev_chain_bg,
+                                fut_5m=fut_5m_bg,
+                                require_oi_confirmation=cfg["require_oi_gate"],
+                                vix=vix_val_bg,
+                            )
+                            prev_chain_bg = chain_bg.copy()
+                            last_bar_seen = bar_ts
+                            spot_bg = float(ind5_bg.iloc[-1]["close"])
+                            store_bg.log_signal_evaluation(sig_bg, spot_bg)
+
+                            if sig_bg.get("decision") in ("BUY CALL", "BUY PUT"):
+                                wanted_s = "CE" if sig_bg["decision"] == "BUY CALL" else "PE"
+                                c_by_k = {str(c.get("instrument_key")): c for c in contracts_bg if c.get("instrument_key")}
+                                chain_bg["lot_size"] = chain_bg["instrument_key"].map(
+                                    lambda k: int(c_by_k.get(str(k), {}).get("lot_size") or 0)
+                                )
+                                lot_rows = [c for c in contracts_bg if str(c.get("instrument_type")).upper() == wanted_s and int(c.get("lot_size") or 0) > 0]
+                                lot_sz_bg = int(lot_rows[0]["lot_size"]) if lot_rows else 0
+                                pick_bg = candidate_picker(
+                                    chain_bg,
+                                    spot_bg,
+                                    wanted_s,
+                                    lot_sz_bg,
+                                    cfg["risk_budget"],
+                                    cfg["max_spread"],
+                                    sig_bg.get("invalidation"),
+                                    sig_bg.get("target_underlying"),
+                                    sig_bg.get("underlying_entry"),
+                                )
+                                bucket_30m = f"{now_local.strftime('%Y%m%d_%H')}_{now_local.minute // 30}"
+                                dedup_key = f"{sig_bg['decision']}_{bucket_30m}"
+                                if pick_bg and dedup_key != last_tg_bucket:
+                                    ok_s, _ = send_telegram_alert(
+                                        cfg["tg_token"],
+                                        f"🚀 *NIFTY V9.4.1 BG SIGNAL: {sig_bg['decision']}*\n"
+                                        f"Strike: `{int(pick_bg['strike'])} {wanted_s}` ({pick_bg.get('moneyness_label', 'ATM')})\n"
+                                        f"Entry: `₹{pick_bg['entry_reference']}` | SL: `₹{pick_bg['stop_reference']}` | Target: `₹{pick_bg['target_reference']}`\n"
+                                        f"1-Lot Risk: `₹{pick_bg.get('risk_per_lot_est', pick_bg['total_risk_est']):.0f}`",
+                                    )
+                                    if ok_s:
+                                        last_tg_bucket = dedup_key
+                                        with self._lock:
+                                            self._alerts_sent += 1
+
+                    with self._lock:
+                        self._last_check_ist = now_local.strftime("%H:%M:%S IST")
+                        self._last_status = "RUNNING_BG_MONITOR"
+                        self._last_error = ""
+                except Exception as exc:
+                    with self._lock:
+                        self._last_check_ist = now_local.strftime("%H:%M:%S IST")
+                        self._last_error = str(exc)[:180]
+                        self._last_status = "BG_ERROR_RETRYING"
+
+                self._stop_event.wait(cfg["interval_sec"])
+
+            with self._lock:
+                self._running = False
+                self._last_status = "STOPPED"
+
+        self._thread = threading.Thread(target=_worker, name="nifty-bg-tg-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        with self._lock:
+            self._running = False
+            self._last_status = "STOPPED"
+
+
+@st.cache_resource
+def get_bg_monitor() -> BackgroundTelegramMonitor:
+    return BackgroundTelegramMonitor()
+
+
 # -------------------- OAUTH CALLBACK HANDLER --------------------
 qp = st.query_params
 if "code" in qp and qp.get("code"):
@@ -1024,6 +1252,30 @@ with st.sidebar:
     with st.expander("📲 Telegram Phone Alerts"):
         tg_token = _secret("TELEGRAM_BOT_TOKEN") or _secret("telegram_bot_token") or st.text_input("Bot Token", type="password")
         tg_chat = _secret("TELEGRAM_CHAT_ID") or _secret("telegram_chat_id") or st.text_input("Chat ID")
+        bg_mon = get_bg_monitor()
+        bg_enable = st.checkbox("🌙 Keep Sending Telegram Alerts When Phone Screen Is Locked", value=True)
+        bg_interval = st.selectbox("Background Check Interval", [60, 120, 180, 300], index=0)
+        if bg_enable and get_active_token() and tg_token and tg_chat:
+            bg_mon.start_or_update(
+                token=get_active_token(),
+                underlying=underlying,
+                expiry_choice=st.session_state.get("selected_expiry_choice", "Current Expiry (Nearest)"),
+                require_oi_gate=require_oi_gate,
+                risk_budget=risk_budget,
+                max_spread=max_spread,
+                tg_token=tg_token,
+                tg_chat=tg_chat,
+                interval_sec=int(bg_interval),
+                db_path=DATA_DIR / "nifty_v90.db",
+            )
+        bg_snap = bg_mon.snapshot()
+        st.caption(f"BG Monitor: `{bg_snap['status']}` | Last: `{bg_snap['last_check_ist'] or 'Waiting'}` | Alerts: `{bg_snap['alerts_sent']}`")
+        if bg_snap["last_error"]:
+            st.caption(f"BG Note: {bg_snap['last_error']}")
+        if st.button("⏹️ Stop Background Screen-Lock Monitor", use_container_width=True):
+            bg_mon.stop()
+            st.toast("Background Telegram monitor stopped.")
+
         if st.button("Send Test Alert", use_container_width=True):
             ok_t, msg_t = send_telegram_alert(tg_token, tg_chat, "✅ *NIFTY V9.1 PRO*: Connected & Ready!")
             st.success("Sent!") if ok_t else st.error(msg_t)
@@ -1151,6 +1403,7 @@ tabs = st.tabs([
 with tabs[0]:
     c_btn1, c_btn2 = st.columns([2, 1])
     expiry_choice = c_btn2.selectbox("Option Expiry", ["Current Expiry (Nearest)", "Next Expiry (2nd)", "Monthly / 3rd Expiry"], index=0)
+    st.session_state["selected_expiry_choice"] = expiry_choice
 
     manual_eval = c_btn1.button(
         "🔄 Fetch 5m/15m Candles + Futures OI + Option Chain & Evaluate Signal",
