@@ -1,7 +1,7 @@
-streamlit>=1.37.0
-pandas>=2.2.0
-numpy>=1.26.0
-plotly>=5.22.0
-requests>=2.31.0
-gspread>=6.1.0
-google-auth>=2.29.0
+streamlit>=1.37,<2
+pandas>=2.0,<3
+numpy>=1.26,<3
+requests>=2.31,<3
+websocket-client>=1.7,<2
+plotly>=5.20,<6
+protobuf>=4.25,<6
