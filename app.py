@@ -26,7 +26,6 @@ from integration_tests_v90 import run_upstox_integration_suite
 from replay_engine import replay_bid_ask_trades, walk_forward_report
 from signal_core import (
     candidate_picker,
-    compute_live_futures_vwap,
     compute_oi_confirmation,
     compute_orb_levels,
     detect_candlestick_patterns,
@@ -36,6 +35,58 @@ from signal_core import (
     resample_futures_oi,
     signal_engine,
 )
+
+try:
+    from signal_core import compute_live_futures_vwap
+except ImportError:
+    def compute_live_futures_vwap(fut_5m=None, live_fut_tick=None) -> dict:
+        base_vwap = np.nan
+        cum_pv = 0.0
+        cum_vol = 0.0
+        last_fut_ltp = np.nan
+        if fut_5m is not None and not fut_5m.empty and {"timestamp", "high", "low", "close", "volume"}.issubset(fut_5m.columns):
+            x = fut_5m.copy()
+            x["timestamp"] = pd.to_datetime(x["timestamp"], utc=True, errors="coerce")
+            x = x.dropna(subset=["timestamp"]).sort_values("timestamp")
+            if not x.empty:
+                today_ist = x["timestamp"].dt.tz_convert(IST).dt.date.max()
+                day_df = x[x["timestamp"].dt.tz_convert(IST).dt.date == today_ist].copy()
+                if not day_df.empty:
+                    tp = (pd.to_numeric(day_df["high"], errors="coerce") + pd.to_numeric(day_df["low"], errors="coerce") + pd.to_numeric(day_df["close"], errors="coerce")) / 3.0
+                    vol = pd.to_numeric(day_df["volume"], errors="coerce").fillna(0.0)
+                    cum_pv = float((tp * vol).sum())
+                    cum_vol = float(vol.sum())
+                    if cum_vol > 0:
+                        base_vwap = cum_pv / cum_vol
+                    last_fut_ltp = float(pd.to_numeric(day_df["close"], errors="coerce").dropna().iloc[-1])
+        live_vwap = base_vwap
+        source = "FUT_CANDLES_VWAP"
+        if isinstance(live_fut_tick, dict):
+            t_ltp = float(live_fut_tick.get("ltp") or 0.0)
+            t_atp = float(live_fut_tick.get("atp") or 0.0)
+            t_vol = float(live_fut_tick.get("volume") or 0.0)
+            if t_ltp > 0:
+                last_fut_ltp = t_ltp
+            if t_atp > 0:
+                live_vwap = t_atp
+                source = "EXCHANGE_LIVE_ATP_VWAP"
+            elif t_ltp > 0 and cum_vol > 0:
+                if t_vol > cum_vol:
+                    live_vwap = (cum_pv + t_ltp * (t_vol - cum_vol)) / t_vol
+                    source = "TICK_UPDATED_VWAP"
+                else:
+                    live_vwap = (cum_pv + t_ltp) / (cum_vol + 1.0)
+                    source = "LIVE_BLENDED_VWAP"
+            elif t_ltp > 0 and not finite(live_vwap):
+                live_vwap = t_ltp
+                source = "LIVE_LTP_INIT"
+        diff_pts = round(last_fut_ltp - live_vwap, 2) if (finite(last_fut_ltp) and finite(live_vwap)) else np.nan
+        return {
+            "fut_vwap": round(float(live_vwap), 2) if finite(live_vwap) else np.nan,
+            "fut_ltp": round(float(last_fut_ltp), 2) if finite(last_fut_ltp) else np.nan,
+            "diff_from_vwap": diff_pts,
+            "source": source,
+        }
 from upstox_oauth_ws import (
     ReadOnlyUpstox,
     UpstoxWebSocketV3Manager,
