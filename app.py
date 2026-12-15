@@ -11,7 +11,7 @@ Upgrades in V9.1 Live-Stream Edition:
 from __future__ import annotations
 
 import io
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, time as dt_time
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -1295,13 +1295,19 @@ with tabs[0]:
                 fig.update_layout(xaxis_rangeslider_visible=False, height=420, margin=dict(l=10, r=10, t=25, b=10))
                 st.plotly_chart(fig, use_container_width=True)
 
+        def _safe_draw_chart():
+            try:
+                _draw_live_tv_chart()
+            except Exception as chart_err:
+                st.warning(f"Live chart fallback active: {chart_err}")
+
         if live_auto_stream and (consent and client) and hasattr(st, "fragment"):
             @st.fragment(run_every=1)
             def tv_chart_1s_fragment():
-                _draw_live_tv_chart()
+                _safe_draw_chart()
             tv_chart_1s_fragment()
         else:
-            _draw_live_tv_chart()
+            _safe_draw_chart()
 
         with st.expander("🏦 ATM Strike Writer & Buyer Matrix (Put/Call Writers & Buyers)", expanded=True):
             s_dom = sig.get("strike_dominance") or {}
