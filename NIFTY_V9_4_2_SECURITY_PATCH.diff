@@ -1,0 +1,170 @@
+--- a/app.py (V9.4.1 notebook embedded source)
++++ b/app.py (V9.4.2 security patch)
+@@ -555,7 +555,7 @@
+         import hmac
+         return bool(returned_state and expected_state and hmac.compare_digest(str(returned_state), str(expected_state)))
+ 
+-APP_VERSION = "9.4.1-PRO"
++APP_VERSION = "9.4.2-SECURITY-PATCH"
+ IST = ZoneInfo("Asia/Kolkata")
+ DATA_DIR = Path("data")
+ DATA_DIR.mkdir(exist_ok=True)
+@@ -1194,9 +1194,22 @@
+     api_secret = _secret("UPSTOX_API_SECRET", st.session_state.get("oauth_api_secret", ""))
+     redirect_uri = _secret("UPSTOX_REDIRECT_URI", st.session_state.get("oauth_redirect_uri", ""))
+ 
+-    if expected_state and returned_state and not validate_oauth_state(returned_state, expected_state):
+-        st.error("OAuth state mismatch detected; login aborted for security.")
+-    elif api_key and api_secret and redirect_uri:
++    # Fail closed: both states must exist and match. Consume the state before
++    # exchanging the code so the callback cannot be replayed in this session.
++    state_is_valid = bool(
++        expected_state
++        and returned_state
++        and validate_oauth_state(returned_state, expected_state)
++    )
++    st.session_state.pop("oauth_expected_state", None)
++
++    if not state_is_valid:
++        st.error("OAuth state missing, expired, or mismatched. Login aborted; start a fresh login.")
++        st.query_params.clear()
++    elif not (api_key and api_secret and redirect_uri):
++        st.error("OAuth configuration is incomplete. Login aborted; check API key/secret/redirect URI in Streamlit Secrets.")
++        st.query_params.clear()
++    else:
+         try:
+             tok_info = exchange_oauth_code_for_token(auth_code, api_key, api_secret, redirect_uri)
+             st.session_state["access_token"] = tok_info["access_token"]
+@@ -1205,9 +1218,8 @@
+             st.query_params.clear()
+             st.toast("Upstox OAuth Login Successful!", icon="✅")
+         except Exception as exc:
+-            st.error(f"OAuth callback exchange error: {exc}")
+-    else:
+-        st.warning(f"OAuth code received (`{auth_code[:8]}...`), enter API Key, Secret & Redirect URI in Tab 6 to complete exchange.")
++            st.query_params.clear()
++            st.error(f"OAuth callback exchange failed: {type(exc).__name__}. Start a fresh login.")
+ 
+ 
+ # -------------------- HEADER & DB RECOVERY NOTICE --------------------
+@@ -1753,9 +1765,14 @@
+                 st.rerun()
+             if not within_b:
+                 st.warning(f"⚠️ {auto_pick.get('risk_note')} — Increase Max Risk Per Trade in Sidebar (`>>`) to `₹{int(auto_pick.get('risk_per_lot_est', 1000)) + 100}` to log this paper trade.")
+-            if st.button("⚡ Open Paper Trade from Recommended Strike", type="primary", use_container_width=True):
++            if st.button(
++                "⚡ Open Paper Trade from Recommended Strike",
++                type="primary",
++                use_container_width=True,
++                disabled=not within_b,
++                help="Blocked: estimated one-lot risk exceeds your configured per-trade risk budget." if not within_b else None,
++            ):
+                 try:
+-                    eff_budget = max(float(risk_budget), float(auto_pick.get("risk_per_lot_est", risk_budget))) if not within_b else float(risk_budget)
+                     tid = db.open_paper_trade(
+                         expiry=str(auto_pick["expiry"]),
+                         option_type=str(auto_pick["option_type"]),
+@@ -1764,7 +1781,7 @@
+                         entry_price=float(auto_pick["entry_reference"]),
+                         stop_price=float(auto_pick["stop_reference"]),
+                         target_price=float(auto_pick["target_reference"]),
+-                        risk_budget=eff_budget,
++                        risk_budget=float(risk_budget),
+                         instrument_key=str(auto_pick["instrument_key"]),
+                         notes="AUTO_V91_SIGNAL",
+                     )
+@@ -1873,7 +1890,7 @@
+         min_vis_t = int(ind_main["unix_ist"].min()) if not ind_main.empty else 0
+         vis_pat_markers = [m for m in clean_markers if int(m.get("time", 0)) >= min_vis_t]
+ 
+-        live_tok_for_js = get_active_token() if (consent and client and live_auto_stream) else ""
++        # Browser chart receives market-data snapshots only; never serialize broker credentials.
+         payload_pro = _json_tv.dumps({
+             "candles": c_arr,
+             "ema9": e9_arr,
+@@ -1885,8 +1902,6 @@
+             "markers": vis_pat_markers,
+             "tfLabel": chart_tf,
+             "intervalSec": int(intv_min_main) * 60,
+-            "token": live_tok_for_js,
+-            "underlyingKey": str(underlying).strip(),
+         })
+ 
+         pro_html = f"""
+@@ -2041,71 +2056,12 @@
+               chart.timeScale().fitContent();
+             }}
+ 
+-            // Live tick-by-tick candle updater inside the chart (preserves user pan & zoom)
+-            let workingCandle = PRO_DATA.candles.length ? Object.assign({{}}, PRO_DATA.candles[PRO_DATA.candles.length - 1]) : null;
++            // This iframe intentionally has no broker token and makes no broker API calls.
++            // It displays the latest server-side snapshot supplied by Streamlit.
+             const badgeEl = document.getElementById("live-px-badge");
+-
+-            function applyLiveTick(px) {{
+-              const val = Number(px);
+-              if (!isFinite(val) || val <= 0 || !workingCandle) return;
+-              const nowUnixIst = Math.floor(Date.now() / 1000) + 19800;
+-              const intv = Number(PRO_DATA.intervalSec || 900);
+-              const bucket = intv >= 86400 ? Number(workingCandle.time) : (Math.floor(nowUnixIst / intv) * intv);
+-
+-              if (bucket > Number(workingCandle.time)) {{
+-                workingCandle = {{
+-                  time: bucket,
+-                  open: Number(workingCandle.close),
+-                  high: Math.max(Number(workingCandle.close), val),
+-                  low: Math.min(Number(workingCandle.close), val),
+-                  close: val,
+-                }};
+-              }} else {{
+-                workingCandle.high = Math.max(Number(workingCandle.high), val);
+-                workingCandle.low = Math.min(Number(workingCandle.low), val);
+-                workingCandle.close = val;
+-              }}
+-
+-              candleSeries.update({{
+-                time: Number(workingCandle.time),
+-                open: Number(workingCandle.open),
+-                high: Number(workingCandle.high),
+-                low: Number(workingCandle.low),
+-                close: Number(workingCandle.close),
+-              }});
+-              if (badgeEl) {{
+-                badgeEl.textContent = "LIVE " + val.toFixed(2);
+-              }}
+-            }}
+-
+-            if (workingCandle && badgeEl) {{
+-              badgeEl.textContent = "LIVE " + Number(workingCandle.close).toFixed(2);
+-            }}
+-
+-            // Poll live quote directly every ~1.2s during NSE market hours when token is active
+-            if (PRO_DATA.token && PRO_DATA.underlyingKey) {{
+-              const qUrl = "https://api.upstox.com/v2/market-quote/ltp?instrument_key=" + encodeURIComponent(PRO_DATA.underlyingKey);
+-              setInterval(async () => {{
+-                try {{
+-                  const now = new Date();
+-                  const ist = new Date(now.toLocaleString("en-US", {{ timeZone: "Asia/Kolkata" }}));
+-                  const wd = ist.getDay();
+-                  const mins = ist.getHours() * 60 + ist.getMinutes();
+-                  if (wd < 1 || wd > 5 || mins < (9 * 60 + 15) || mins > (15 * 60 + 30)) return;
+-                  const r = await fetch(qUrl, {{
+-                    headers: {{ "Authorization": "Bearer " + PRO_DATA.token, "Accept": "application/json" }}
+-                  }});
+-                  if (!r.ok) return;
+-                  const j = await r.json();
+-                  const d = j && j.data ? j.data : {{}};
+-                  for (const k in d) {{
+-                    if (d[k] && isFinite(Number(d[k].last_price))) {{
+-                      applyLiveTick(Number(d[k].last_price));
+-                      break;
+-                    }}
+-                  }}
+-                }} catch (_) {{}}
+-              }}, 1200);
++            const snapshotCandle = PRO_DATA.candles.length ? PRO_DATA.candles[PRO_DATA.candles.length - 1] : null;
++            if (snapshotCandle && badgeEl) {{
++              badgeEl.textContent = "SERVER SNAPSHOT " + Number(snapshotCandle.close).toFixed(2);
+             }}
+ 
+             if (typeof ResizeObserver !== "undefined") {{
