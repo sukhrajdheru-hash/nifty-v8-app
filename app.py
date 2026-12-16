@@ -1788,10 +1788,10 @@ with tabs[0]:
         k7.metric("PDH / PDL", f"{prev_day['pdh']:.0f} / {prev_day['pdl']:.0f}" if prev_day else "N/A")
         k8.metric("15m ORB H/L", f"{orb['orb_high']:.0f} / {orb['orb_low']:.0f}" if orb else "N/A")
 
-        # Pro-Level TradingView Lightweight Chart (Default 15m · 15m/30m/1h/1d · True Hand Pan & Zoom, Zero Auto-Reset)
+        # Pro-Level TradingView Lightweight Chart (Default 15m · 15m/30m/1h/1d · Live Tick-by-Tick + Hand Pan & Zoom)
         tf_col1, tf_col2 = st.columns([1.8, 2.2])
         chart_tf = tf_col1.radio("Chart Timeframe", ["15m", "30m", "1h", "1d"], index=0, horizontal=True, key="pro_tv_tf")
-        tf_col2.caption("TradingView Pro Chart · Hath/finger naal Pan & Zoom karo (auto-reset nahi hovega) · Default: 15m")
+        tf_col2.caption("Live Tick-by-Tick Candles · Hath/finger naal Pan & Zoom karo (auto-reset nahi hovega)")
 
         def _build_tf_candles(src_5m: pd.DataFrame, src_15m: pd.DataFrame | None, tf_sel: str) -> tuple[pd.DataFrame, int]:
             base_c = (src_15m if (src_15m is not None and not src_15m.empty) else src_5m).copy()
@@ -1830,7 +1830,6 @@ with tabs[0]:
 
         ind_main = indicators(live_df_main, futures_df=st.session_state.get("fut_5m")).tail(150).copy().reset_index(drop=True)
         raw_markers = detect_all_candlestick_markers(ind_main)
-        # De-overlap markers so labels stay readable on mobile screens (at least 2 bars apart)
         clean_markers = []
         last_m_time = -999999999
         for mk in sorted(raw_markers, key=lambda m: int(m.get("time", 0))):
@@ -1872,6 +1871,7 @@ with tabs[0]:
         min_vis_t = int(ind_main["unix_ist"].min()) if not ind_main.empty else 0
         vis_pat_markers = [m for m in clean_markers if int(m.get("time", 0)) >= min_vis_t]
 
+        live_tok_for_js = get_active_token() if (consent and client and live_auto_stream) else ""
         payload_pro = _json_tv.dumps({
             "candles": c_arr,
             "ema9": e9_arr,
@@ -1882,6 +1882,9 @@ with tabs[0]:
             "st_bear": str_arr,
             "markers": vis_pat_markers,
             "tfLabel": chart_tf,
+            "intervalSec": int(intv_min_main) * 60,
+            "token": live_tok_for_js,
+            "underlyingKey": str(underlying).strip(),
         })
 
         pro_html = f"""
@@ -1905,6 +1908,11 @@ with tabs[0]:
               font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 4px; cursor: pointer;
             }}
             .chip.on {{ background: #2962ff; color: #ffffff; border-color: #2962ff; }}
+            .pro-right {{ display: flex; align-items: center; gap: 6px; }}
+            .live-pill {{
+              font-size: 10px; font-weight: 700; color: #089981;
+              background: rgba(8,153,129,0.12); padding: 2px 6px; border-radius: 4px;
+            }}
             .reset-btn {{
               border: 1px solid #d1d4dc; background: #ffffff; color: #131722;
               font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 4px; cursor: pointer;
@@ -1924,7 +1932,10 @@ with tabs[0]:
                 <button class="chip on" id="c-st" onclick="togglePro('st')">Supertrend</button>
                 <button class="chip on" id="c-pat" onclick="togglePro('pat')">Patterns</button>
               </div>
-              <button class="reset-btn" onclick="resetProView()">Fit / Reset</button>
+              <div class="pro-right">
+                <span class="live-pill" id="live-px-badge">LIVE</span>
+                <button class="reset-btn" onclick="resetProView()">Fit / Reset</button>
+              </div>
             </div>
             <div id="tv-pro-canvas"></div>
           </div>
@@ -2026,6 +2037,73 @@ with tabs[0]:
 
             function resetProView() {{
               chart.timeScale().fitContent();
+            }}
+
+            // Live tick-by-tick candle updater inside the chart (preserves user pan & zoom)
+            let workingCandle = PRO_DATA.candles.length ? Object.assign({{}}, PRO_DATA.candles[PRO_DATA.candles.length - 1]) : null;
+            const badgeEl = document.getElementById("live-px-badge");
+
+            function applyLiveTick(px) {{
+              const val = Number(px);
+              if (!isFinite(val) || val <= 0 || !workingCandle) return;
+              const nowUnixIst = Math.floor(Date.now() / 1000) + 19800;
+              const intv = Number(PRO_DATA.intervalSec || 900);
+              const bucket = intv >= 86400 ? Number(workingCandle.time) : (Math.floor(nowUnixIst / intv) * intv);
+
+              if (bucket > Number(workingCandle.time)) {{
+                workingCandle = {{
+                  time: bucket,
+                  open: Number(workingCandle.close),
+                  high: Math.max(Number(workingCandle.close), val),
+                  low: Math.min(Number(workingCandle.close), val),
+                  close: val,
+                }};
+              }} else {{
+                workingCandle.high = Math.max(Number(workingCandle.high), val);
+                workingCandle.low = Math.min(Number(workingCandle.low), val);
+                workingCandle.close = val;
+              }}
+
+              candleSeries.update({{
+                time: Number(workingCandle.time),
+                open: Number(workingCandle.open),
+                high: Number(workingCandle.high),
+                low: Number(workingCandle.low),
+                close: Number(workingCandle.close),
+              }});
+              if (badgeEl) {{
+                badgeEl.textContent = "LIVE " + val.toFixed(2);
+              }}
+            }}
+
+            if (workingCandle && badgeEl) {{
+              badgeEl.textContent = "LIVE " + Number(workingCandle.close).toFixed(2);
+            }}
+
+            // Poll live quote directly every ~1.2s during NSE market hours when token is active
+            if (PRO_DATA.token && PRO_DATA.underlyingKey) {{
+              const qUrl = "https://api.upstox.com/v2/market-quote/ltp?instrument_key=" + encodeURIComponent(PRO_DATA.underlyingKey);
+              setInterval(async () => {{
+                try {{
+                  const now = new Date();
+                  const ist = new Date(now.toLocaleString("en-US", {{ timeZone: "Asia/Kolkata" }}));
+                  const wd = ist.getDay();
+                  const mins = ist.getHours() * 60 + ist.getMinutes();
+                  if (wd < 1 || wd > 5 || mins < (9 * 60 + 15) || mins > (15 * 60 + 30)) return;
+                  const r = await fetch(qUrl, {{
+                    headers: {{ "Authorization": "Bearer " + PRO_DATA.token, "Accept": "application/json" }}
+                  }});
+                  if (!r.ok) return;
+                  const j = await r.json();
+                  const d = j && j.data ? j.data : {{}};
+                  for (const k in d) {{
+                    if (d[k] && isFinite(Number(d[k].last_price))) {{
+                      applyLiveTick(Number(d[k].last_price));
+                      break;
+                    }}
+                  }}
+                }} catch (_) {{}}
+              }}, 1200);
             }}
 
             if (typeof ResizeObserver !== "undefined") {{
