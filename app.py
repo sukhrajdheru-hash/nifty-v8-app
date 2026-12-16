@@ -1788,10 +1788,10 @@ with tabs[0]:
         k7.metric("PDH / PDL", f"{prev_day['pdh']:.0f} / {prev_day['pdl']:.0f}" if prev_day else "N/A")
         k8.metric("15m ORB H/L", f"{orb['orb_high']:.0f} / {orb['orb_low']:.0f}" if orb else "N/A")
 
-        # Unified Interactive Main Chart (Default 15m · 15m/30m/1h/1d · Hand Pan & Zoom + Candlestick Pattern Labels)
+        # Pro-Level TradingView Lightweight Chart (Default 15m · 15m/30m/1h/1d · True Hand Pan & Zoom, Zero Auto-Reset)
         tf_col1, tf_col2 = st.columns([1.8, 2.2])
-        chart_tf = tf_col1.radio("Chart Timeframe", ["15m", "30m", "1h", "1d"], index=0, horizontal=True, key="main_chart_tf_15m")
-        tf_col2.caption("Hath/finger naal Pan & Zoom karo (auto-reset nahi hovega) · Candlestick Pattern Labels Active")
+        chart_tf = tf_col1.radio("Chart Timeframe", ["15m", "30m", "1h", "1d"], index=0, horizontal=True, key="pro_tv_tf")
+        tf_col2.caption("TradingView Pro Chart · Hath/finger naal Pan & Zoom karo (auto-reset nahi hovega) · Default: 15m")
 
         def _build_tf_candles(src_5m: pd.DataFrame, src_15m: pd.DataFrame | None, tf_sel: str) -> tuple[pd.DataFrame, int]:
             base_c = (src_15m if (src_15m is not None and not src_15m.empty) else src_5m).copy()
@@ -1806,111 +1806,239 @@ with tabs[0]:
             }).dropna(subset=["open", "close"]).reset_index()
             return g, mins
 
-        def _draw_live_tv_chart():
-            src_5 = st.session_state.get("candles")
-            if src_5 is None or src_5.empty:
-                src_5 = df
-            src_15 = st.session_state.get("candles15")
-            base_df, intv_min = _build_tf_candles(src_5, src_15, chart_tf)
-            if base_df is None or base_df.empty:
-                base_df = df
+        src_5_main = st.session_state.get("candles")
+        if src_5_main is None or src_5_main.empty:
+            src_5_main = df
+        src_15_main = st.session_state.get("candles15")
+        base_df_main, intv_min_main = _build_tf_candles(src_5_main, src_15_main, chart_tf)
+        if base_df_main is None or base_df_main.empty:
+            base_df_main = df
 
-            ws_latest = ws_mgr.get_latest_ticks()
-            ws_spot_node = ws_latest.get(underlying) or {}
-            tick_px = float(ws_spot_node.get("ltp") or st.session_state.get("live_spot_ltp") or base_df.iloc[-1]["close"])
+        ws_latest_main = ws_mgr.get_latest_ticks()
+        ws_spot_main = ws_latest_main.get(underlying) or {}
+        tick_px_main = float(ws_spot_main.get("ltp") or st.session_state.get("live_spot_ltp") or base_df_main.iloc[-1]["close"])
 
-            if intv_min <= 60:
-                live_df = merge_live_tick_into_candles(base_df, tick_px, interval_minutes=intv_min)
-            else:
-                live_df = base_df.copy()
-                if finite(tick_px) and float(tick_px) > 0 and not live_df.empty:
-                    idx_last = len(live_df) - 1
-                    live_df.at[idx_last, "high"] = max(float(live_df.at[idx_last, "high"]), float(tick_px))
-                    live_df.at[idx_last, "low"] = min(float(live_df.at[idx_last, "low"]), float(tick_px))
-                    live_df.at[idx_last, "close"] = float(tick_px)
-
-            ind_live = indicators(live_df, futures_df=st.session_state.get("fut_5m")).tail(120).copy().reset_index(drop=True)
-            pat_markers = detect_all_candlestick_markers(ind_live)
-            plot_df = ind_live.copy()
-            plot_df["ist"] = pd.to_datetime(plot_df["timestamp"], utc=True, errors="coerce").dt.tz_convert(IST)
-            unix_to_ist = {
-                int((pd.Timestamp(r["timestamp"]).tz_convert(IST).timestamp()) + 19800): r["ist"]
-                for _, r in plot_df.iterrows()
-                if pd.notna(r.get("timestamp"))
-            }
-
-            fig = go.Figure(data=[
-                go.Candlestick(
-                    x=plot_df["ist"],
-                    open=plot_df["open"],
-                    high=plot_df["high"],
-                    low=plot_df["low"],
-                    close=plot_df["close"],
-                    name=f"NIFTY {chart_tf}",
-                ),
-                go.Scatter(x=plot_df["ist"], y=plot_df["ema_9"], name="EMA 9", line=dict(width=1.4, color="#2962ff")),
-                go.Scatter(x=plot_df["ist"], y=plot_df["ema_21"], name="EMA 21", line=dict(width=1.4, color="#ff6d00")),
-                go.Scatter(x=plot_df["ist"], y=plot_df["ema_50"], name="EMA 50", line=dict(width=1.3, color="#9c27b0")),
-                go.Scatter(x=plot_df["ist"], y=plot_df["vwap"], name="VWAP", line=dict(width=2.0, dash="dot", color="#e91e63")),
-                go.Scatter(x=plot_df["ist"], y=plot_df["supertrend"], name="Supertrend", line=dict(width=1.6, color="#00c853")),
-            ])
-
-            # Add candlestick pattern labels (BULL ENGULF, BEAR ENGULF, HAMMER, SHOOT STAR, etc.)
-            for idx_r, r_row in plot_df.iterrows():
-                t_u = int((pd.Timestamp(r_row["timestamp"]).timestamp()) + 19800)
-                m_hit = next((m for m in pat_markers if int(m.get("time", -1)) == t_u), None)
-                if m_hit:
-                    is_bull = str(m_hit.get("position")) == "belowBar"
-                    y_pos = float(r_row["low"]) if is_bull else float(r_row["high"])
-                    fig.add_annotation(
-                        x=r_row["ist"],
-                        y=y_pos,
-                        text=str(m_hit.get("text", "")),
-                        showarrow=True,
-                        arrowhead=2,
-                        arrowsize=1.0,
-                        arrowwidth=1.4,
-                        arrowcolor=str(m_hit.get("color", "#089981")),
-                        ax=0,
-                        ay=18 if is_bull else -18,
-                        font=dict(size=9.5, color=str(m_hit.get("color", "#089981")), family="sans-serif"),
-                        bgcolor="rgba(255,255,255,0.85)",
-                    )
-
-            if intv_min < 1440:
-                fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")])
-            fig.update_layout(
-                uirevision=f"main_chart_keep_view_{chart_tf}",
-                dragmode="pan",
-                xaxis_rangeslider_visible=False,
-                height=460,
-                margin=dict(l=10, r=10, t=28, b=10),
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-                yaxis=dict(tickformat=".2f", autorange=True),
-            )
-            st.plotly_chart(
-                fig,
-                use_container_width=True,
-                config={
-                    "scrollZoom": True,
-                    "displayModeBar": True,
-                    "modeBarButtonsToAdd": ["drawline", "eraseshape"],
-                },
-            )
-
-        def _safe_draw_chart():
-            try:
-                _draw_live_tv_chart()
-            except Exception as chart_err:
-                st.warning(f"Chart fallback active: {chart_err}")
-
-        if live_auto_stream and (consent and client) and hasattr(st, "fragment"):
-            @st.fragment(run_every=1)
-            def tv_chart_1s_fragment():
-                _safe_draw_chart()
-            tv_chart_1s_fragment()
+        if intv_min_main <= 60:
+            live_df_main = merge_live_tick_into_candles(base_df_main, tick_px_main, interval_minutes=intv_min_main)
         else:
-            _safe_draw_chart()
+            live_df_main = base_df_main.copy()
+            if finite(tick_px_main) and float(tick_px_main) > 0 and not live_df_main.empty:
+                idx_l = len(live_df_main) - 1
+                live_df_main.at[idx_l, "high"] = max(float(live_df_main.at[idx_l, "high"]), float(tick_px_main))
+                live_df_main.at[idx_l, "low"] = min(float(live_df_main.at[idx_l, "low"]), float(tick_px_main))
+                live_df_main.at[idx_l, "close"] = float(tick_px_main)
+
+        ind_main = indicators(live_df_main, futures_df=st.session_state.get("fut_5m")).tail(150).copy().reset_index(drop=True)
+        raw_markers = detect_all_candlestick_markers(ind_main)
+        # De-overlap markers so labels stay readable on mobile screens (at least 2 bars apart)
+        clean_markers = []
+        last_m_time = -999999999
+        for mk in sorted(raw_markers, key=lambda m: int(m.get("time", 0))):
+            t_mk = int(mk.get("time", 0))
+            step_sec = max(intv_min_main, 5) * 60 * 2
+            if t_mk - last_m_time >= step_sec:
+                clean_markers.append(mk)
+                last_m_time = t_mk
+
+        ts_m = pd.to_datetime(ind_main["timestamp"], utc=True, errors="coerce")
+        ind_main["unix_ist"] = (ts_m.astype("int64") // 10**9) + 19800
+        ind_main = ind_main.dropna(subset=["unix_ist", "open", "high", "low", "close"]).drop_duplicates("unix_ist", keep="last")
+
+        c_arr, e9_arr, e21_arr, e50_arr, vwap_arr, stb_arr, str_arr = [], [], [], [], [], [], []
+        for _, r in ind_main.iterrows():
+            t_s = int(r["unix_ist"])
+            c_arr.append({
+                "time": t_s,
+                "open": round(float(r["open"]), 2),
+                "high": round(float(r["high"]), 2),
+                "low": round(float(r["low"]), 2),
+                "close": round(float(r["close"]), 2),
+            })
+            if "ema_9" in ind_main.columns and finite(r.get("ema_9")):
+                e9_arr.append({"time": t_s, "value": round(float(r["ema_9"]), 2)})
+            if "ema_21" in ind_main.columns and finite(r.get("ema_21")):
+                e21_arr.append({"time": t_s, "value": round(float(r["ema_21"]), 2)})
+            if "ema_50" in ind_main.columns and finite(r.get("ema_50")):
+                e50_arr.append({"time": t_s, "value": round(float(r["ema_50"]), 2)})
+            if "vwap" in ind_main.columns and finite(r.get("vwap")):
+                vwap_arr.append({"time": t_s, "value": round(float(r["vwap"]), 2)})
+            if "supertrend" in ind_main.columns and finite(r.get("supertrend")):
+                pt_st = {"time": t_s, "value": round(float(r["supertrend"]), 2)}
+                if int(r.get("st_dir") or 1) == 1:
+                    stb_arr.append(pt_st)
+                else:
+                    str_arr.append(pt_st)
+
+        min_vis_t = int(ind_main["unix_ist"].min()) if not ind_main.empty else 0
+        vis_pat_markers = [m for m in clean_markers if int(m.get("time", 0)) >= min_vis_t]
+
+        payload_pro = _json_tv.dumps({
+            "candles": c_arr,
+            "ema9": e9_arr,
+            "ema21": e21_arr,
+            "ema50": e50_arr,
+            "vwap": vwap_arr,
+            "st_bull": stb_arr,
+            "st_bear": str_arr,
+            "markers": vis_pat_markers,
+            "tfLabel": chart_tf,
+        })
+
+        pro_html = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+          <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+          <style>
+            * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+            html, body {{ width: 100%; height: 470px; background: #ffffff; color: #131722; overflow: hidden; }}
+            .pro-shell {{ width: 100%; height: 470px; border: 1px solid #e0e3eb; border-radius: 8px; background: #ffffff; display: flex; flex-direction: column; }}
+            .pro-bar {{
+              display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+              gap: 6px; padding: 6px 8px; border-bottom: 1px solid #f0f3fa; background: #f8f9fd;
+            }}
+            .pro-chips {{ display: flex; flex-wrap: wrap; gap: 4px; }}
+            .chip {{
+              border: 1px solid #d1d4dc; background: #ffffff; color: #131722;
+              font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 4px; cursor: pointer;
+            }}
+            .chip.on {{ background: #2962ff; color: #ffffff; border-color: #2962ff; }}
+            .reset-btn {{
+              border: 1px solid #d1d4dc; background: #ffffff; color: #131722;
+              font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 4px; cursor: pointer;
+            }}
+            #tv-pro-canvas {{
+              flex: 1; width: 100%; position: relative;
+              touch-action: none; -webkit-user-select: none; user-select: none;
+            }}
+          </style>
+        </head>
+        <body>
+          <div class="pro-shell">
+            <div class="pro-bar">
+              <div class="pro-chips">
+                <button class="chip on" id="c-ema" onclick="togglePro('ema')">EMA 9/21/50</button>
+                <button class="chip on" id="c-vwap" onclick="togglePro('vwap')">VWAP</button>
+                <button class="chip on" id="c-st" onclick="togglePro('st')">Supertrend</button>
+                <button class="chip on" id="c-pat" onclick="togglePro('pat')">Patterns</button>
+              </div>
+              <button class="reset-btn" onclick="resetProView()">Fit / Reset</button>
+            </div>
+            <div id="tv-pro-canvas"></div>
+          </div>
+          <script>
+            const PRO_DATA = {payload_pro};
+            const host = document.getElementById("tv-pro-canvas");
+
+            const chart = LightweightCharts.createChart(host, {{
+              width: host.clientWidth || 360,
+              height: host.clientHeight || 425,
+              layout: {{
+                background: {{ type: "solid", color: "#ffffff" }},
+                textColor: "#131722",
+                fontSize: 11,
+              }},
+              grid: {{
+                vertLines: {{ color: "#f0f3fa" }},
+                horzLines: {{ color: "#f0f3fa" }},
+              }},
+              crosshair: {{
+                mode: LightweightCharts.CrosshairMode.Magnet,
+              }},
+              rightPriceScale: {{
+                borderColor: "#e0e3eb",
+                autoScale: true,
+              }},
+              timeScale: {{
+                borderColor: "#e0e3eb",
+                timeVisible: true,
+                secondsVisible: false,
+                rightOffset: 6,
+                barSpacing: 8,
+                fixLeftEdge: false,
+                fixRightEdge: false,
+              }},
+              kineticScroll: {{
+                touch: true,
+                mouse: true,
+              }},
+              handleScroll: {{
+                mouseWheel: true,
+                pressedMouseMove: true,
+                horzTouchDrag: true,
+                vertTouchDrag: true,
+              }},
+              handleScale: {{
+                axisPressedMouseMove: {{ time: true, price: true }},
+                axisDoubleClickReset: {{ time: true, price: true }},
+                mouseWheel: true,
+                pinch: true,
+              }},
+            }});
+
+            const candleSeries = chart.addCandlestickSeries({{
+              upColor: "#089981",
+              downColor: "#f23645",
+              borderVisible: false,
+              wickUpColor: "#089981",
+              wickDownColor: "#f23645",
+            }});
+            candleSeries.setData(PRO_DATA.candles);
+            candleSeries.setMarkers(PRO_DATA.markers);
+
+            const ema9 = chart.addLineSeries({{ color: "#2962ff", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false }});
+            ema9.setData(PRO_DATA.ema9);
+
+            const ema21 = chart.addLineSeries({{ color: "#ff6d00", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false }});
+            ema21.setData(PRO_DATA.ema21);
+
+            const ema50 = chart.addLineSeries({{ color: "#9c27b0", lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+            ema50.setData(PRO_DATA.ema50);
+
+            const vwapLine = chart.addLineSeries({{ color: "#e91e63", lineWidth: 2.0, lineStyle: 2, priceLineVisible: false, lastValueVisible: true, title: "VWAP" }});
+            vwapLine.setData(PRO_DATA.vwap);
+
+            const stBull = chart.addLineSeries({{ color: "#00c853", lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }});
+            stBull.setData(PRO_DATA.st_bull);
+
+            const stBear = chart.addLineSeries({{ color: "#ff1744", lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }});
+            stBear.setData(PRO_DATA.st_bear);
+
+            const visState = {{ ema: true, vwap: true, st: true, pat: true }};
+            function togglePro(k) {{
+              visState[k] = !visState[k];
+              document.getElementById("c-" + k).classList.toggle("on", visState[k]);
+              if (k === "ema") {{
+                ema9.applyOptions({{ visible: visState.ema }});
+                ema21.applyOptions({{ visible: visState.ema }});
+                ema50.applyOptions({{ visible: visState.ema }});
+              }} else if (k === "vwap") {{
+                vwapLine.applyOptions({{ visible: visState.vwap }});
+              }} else if (k === "st") {{
+                stBull.applyOptions({{ visible: visState.st }});
+                stBear.applyOptions({{ visible: visState.st }});
+              }} else if (k === "pat") {{
+                candleSeries.setMarkers(visState.pat ? PRO_DATA.markers : []);
+              }}
+            }}
+
+            function resetProView() {{
+              chart.timeScale().fitContent();
+            }}
+
+            if (typeof ResizeObserver !== "undefined") {{
+              const ro = new ResizeObserver(() => {{
+                chart.applyOptions({{ width: host.clientWidth, height: host.clientHeight }});
+              }});
+              ro.observe(host);
+            }}
+          </script>
+        </body>
+        </html>
+        """
+        components.html(pro_html, height=476, scrolling=False)
 
         with st.expander("🏦 ATM Strike Writer & Buyer Matrix (Put/Call Writers & Buyers)", expanded=True):
             s_dom = sig.get("strike_dominance") or {}
