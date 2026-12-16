@@ -1300,9 +1300,9 @@ def render_fut_vwap_mini_chart(
     fut_sym: str = "NIFTY FUT",
 ):
     """
-    Renders a clean mini chart with ONLY the 3 lines (VWAP, Nifty 50, Nifty 50 Fut),
-    directional Red/Green arrow, and a right-side price point panel displaying
-    live VWAP, Nifty 50, and Nifty 50 Fut points.
+    Renders a single clean mini chart with ONLY the 3 lines (Nifty 50, Nifty 50 Fut, VWAP),
+    Red/Green directional gap arrow, and direct point labels at the right end of each line.
+    No separate panel below the chart.
     """
     today_str = now_ist().date().isoformat()
     history_key = f"fut_vwap_15m_hist_{today_str}"
@@ -1383,102 +1383,81 @@ def render_fut_vwap_mini_chart(
 
     st.session_state[history_key] = hist
 
-    c_chart, c_panel = st.columns([3.1, 1.3])
-
-    with c_chart:
-        if len(hist) >= 2:
-            h_df = pd.DataFrame(hist)
-            fig = go.Figure()
-            if "spot_px" in h_df.columns and pd.to_numeric(h_df["spot_px"], errors="coerce").notna().any():
-                fig.add_trace(go.Scatter(
-                    x=h_df["time_ist"],
-                    y=pd.to_numeric(h_df["spot_px"], errors="coerce"),
-                    mode="lines+markers",
-                    marker=dict(size=4),
-                    name="Nifty 50",
-                    connectgaps=True,
-                    line=dict(width=2.2, color="#131722"),
-                ))
+    if len(hist) >= 2:
+        h_df = pd.DataFrame(hist)
+        fig = go.Figure()
+        if "spot_px" in h_df.columns and pd.to_numeric(h_df["spot_px"], errors="coerce").notna().any():
             fig.add_trace(go.Scatter(
                 x=h_df["time_ist"],
-                y=pd.to_numeric(h_df["fut_px"], errors="coerce"),
+                y=pd.to_numeric(h_df["spot_px"], errors="coerce"),
                 mode="lines+markers",
                 marker=dict(size=4),
-                name="Nifty 50 Fut",
-                line=dict(width=2.2, color="#2962ff"),
+                name="Nifty 50",
+                connectgaps=True,
+                line=dict(width=2.2, color="#131722"),
             ))
-            fig.add_trace(go.Scatter(
-                x=h_df["time_ist"],
-                y=pd.to_numeric(h_df["vwap_px"], errors="coerce"),
-                mode="lines",
-                name="VWAP",
-                line=dict(width=2.0, color="#e91e63"),
-            ))
+        fig.add_trace(go.Scatter(
+            x=h_df["time_ist"],
+            y=pd.to_numeric(h_df["fut_px"], errors="coerce"),
+            mode="lines+markers",
+            marker=dict(size=4),
+            name="Nifty 50 Fut",
+            line=dict(width=2.2, color="#2962ff"),
+        ))
+        fig.add_trace(go.Scatter(
+            x=h_df["time_ist"],
+            y=pd.to_numeric(h_df["vwap_px"], errors="coerce"),
+            mode="lines",
+            name="VWAP",
+            line=dict(width=2.0, color="#e91e63"),
+        ))
 
-            x_end = h_df["time_ist"].iloc[-1]
-            if finite(spot_ltp) and float(spot_ltp) > 0 and finite(fut_vwap) and float(fut_vwap) > 0:
-                if float(fut_vwap) > float(spot_ltp):
-                    fig.add_annotation(
-                        x=x_end, y=float(fut_vwap), ax=x_end, ay=float(spot_ltp),
-                        xref="x", yref="y", axref="x", ayref="y",
-                        showarrow=True, arrowhead=2, arrowsize=1.2, arrowwidth=2.4, arrowcolor="#d32f2f",
-                    )
-                elif float(fut_vwap) < float(spot_ltp):
-                    fig.add_annotation(
-                        x=x_end, y=float(spot_ltp), ax=x_end, ay=float(fut_vwap),
-                        xref="x", yref="y", axref="x", ayref="y",
-                        showarrow=True, arrowhead=2, arrowsize=1.2, arrowwidth=2.4, arrowcolor="#089981",
-                    )
+        x_end = h_df["time_ist"].iloc[-1]
+        if finite(spot_ltp) and float(spot_ltp) > 0 and finite(fut_vwap) and float(fut_vwap) > 0:
+            if float(fut_vwap) > float(spot_ltp):
+                fig.add_annotation(
+                    x=x_end, y=float(fut_vwap), ax=x_end, ay=float(spot_ltp),
+                    xref="x", yref="y", axref="x", ayref="y",
+                    showarrow=True, arrowhead=2, arrowsize=1.2, arrowwidth=2.4, arrowcolor="#d32f2f",
+                )
+            elif float(fut_vwap) < float(spot_ltp):
+                fig.add_annotation(
+                    x=x_end, y=float(spot_ltp), ax=x_end, ay=float(fut_vwap),
+                    xref="x", yref="y", axref="x", ayref="y",
+                    showarrow=True, arrowhead=2, arrowsize=1.2, arrowwidth=2.4, arrowcolor="#089981",
+                )
 
-            fig.update_layout(
-                uirevision="mini_chart_3lines_stable",
-                height=215,
-                margin=dict(l=6, r=6, t=10, b=6),
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-                xaxis=dict(showgrid=False),
-                yaxis=dict(showgrid=True, gridcolor="#f0f3fa", autorange=True, tickformat=".0f"),
+        # Direct point text annotations on the right side of the 3 graph lines
+        if finite(fut_vwap) and float(fut_vwap) > 0:
+            fig.add_annotation(
+                x=x_end, y=float(fut_vwap), text=f" {float(fut_vwap):.0f}",
+                showarrow=False, xanchor="left", yanchor="middle",
+                font=dict(size=11, color="#e91e63", family="sans-serif"),
             )
-            st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
-        else:
-            st.caption("Live data collect ho reha hai...")
+        if finite(fut_ltp) and float(fut_ltp) > 0:
+            fig.add_annotation(
+                x=x_end, y=float(fut_ltp), text=f" {float(fut_ltp):.0f}",
+                showarrow=False, xanchor="left", yanchor="middle",
+                font=dict(size=11, color="#2962ff", family="sans-serif"),
+            )
+        if finite(spot_ltp) and float(spot_ltp) > 0:
+            fig.add_annotation(
+                x=x_end, y=float(spot_ltp), text=f" {float(spot_ltp):.0f}",
+                showarrow=False, xanchor="left", yanchor="middle",
+                font=dict(size=11, color="#131722", family="sans-serif"),
+            )
 
-    with c_panel:
-        vwap_txt = f"{float(fut_vwap):,.2f}" if (finite(fut_vwap) and float(fut_vwap) > 0) else "—"
-        spot_txt = f"{float(spot_ltp):,.2f}" if (finite(spot_ltp) and float(spot_ltp) > 0) else "—"
-        fut_txt = f"{float(fut_ltp):,.2f}" if (finite(fut_ltp) and float(fut_ltp) > 0) else "—"
-        ms_now = now_ist().strftime("%H:%M:%S.%f")[:-3]
-        st.markdown(
-            f"""
-            <div style="border:1px solid #e0e3eb;border-radius:8px;padding:10px;background:#f8f9fd;">
-              <div style="font-size:11px;color:#e91e63;font-weight:700;">VWAP</div>
-              <div id="rt-vwap-pt" style="font-size:15px;font-weight:800;color:#131722;margin-bottom:8px;">{vwap_txt}</div>
-              <div style="font-size:11px;color:#131722;font-weight:700;">Nifty 50</div>
-              <div id="rt-spot-pt" style="font-size:15px;font-weight:800;color:#131722;margin-bottom:8px;">{spot_txt}</div>
-              <div style="font-size:11px;color:#2962ff;font-weight:700;">Nifty 50 Fut</div>
-              <div id="rt-fut-pt" style="font-size:15px;font-weight:800;color:#131722;">{fut_txt}</div>
-              <div id="rt-ms-clock" style="font-size:10px;color:#6c7280;margin-top:6px;">{ms_now}</div>
-            </div>
-            <script>
-              (function() {{
-                const el = document.getElementById("rt-ms-clock");
-                if (el && !window.__rtMsTimer) {{
-                  window.__rtMsTimer = setInterval(() => {{
-                    const node = document.getElementById("rt-ms-clock");
-                    if (!node) return;
-                    const now = new Date();
-                    const ist = new Date(now.toLocaleString("en-US", {{ timeZone: "Asia/Kolkata" }}));
-                    const hh = String(ist.getHours()).padStart(2, "0");
-                    const mm = String(ist.getMinutes()).padStart(2, "0");
-                    const ss = String(ist.getSeconds()).padStart(2, "0");
-                    const ms = String(ist.getMilliseconds()).padStart(3, "0");
-                    node.textContent = hh + ":" + mm + ":" + ss + "." + ms;
-                  }}, 75);
-                }}
-              }})();
-            </script>
-            """,
-            unsafe_allow_html=True,
+        fig.update_layout(
+            uirevision="mini_chart_3lines_clean_v3",
+            height=220,
+            margin=dict(l=6, r=52, t=10, b=6),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            xaxis=dict(showgrid=False),
+            yaxis=dict(showgrid=True, gridcolor="#f0f3fa", autorange=True, tickformat=".0f"),
         )
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    else:
+        st.caption("Live data collect ho reha hai...")
 
 
 # -------------------- LIVE AUTO-UPDATING TICKER BAR (SPOT + CURRENT MONTH FUTURE VWAP) --------------------
@@ -1809,10 +1788,10 @@ with tabs[0]:
         k7.metric("PDH / PDL", f"{prev_day['pdh']:.0f} / {prev_day['pdl']:.0f}" if prev_day else "N/A")
         k8.metric("15m ORB H/L", f"{orb['orb_high']:.0f} / {orb['orb_low']:.0f}" if orb else "N/A")
 
-        # Unified Interactive Main Chart (Default 15m · Options: 15m / 30m / 1h / 1d · Hand Pan & Zoom)
+        # Unified Interactive Main Chart (Default 15m · 15m/30m/1h/1d · Hand Pan & Zoom + Candlestick Pattern Labels)
         tf_col1, tf_col2 = st.columns([1.8, 2.2])
         chart_tf = tf_col1.radio("Chart Timeframe", ["15m", "30m", "1h", "1d"], index=0, horizontal=True, key="main_chart_tf_15m")
-        tf_col2.caption("Hath/finger naal Pan & Zoom karo (auto-reset nahi hovega) · Default: 15m")
+        tf_col2.caption("Hath/finger naal Pan & Zoom karo (auto-reset nahi hovega) · Candlestick Pattern Labels Active")
 
         def _build_tf_candles(src_5m: pd.DataFrame, src_15m: pd.DataFrame | None, tf_sel: str) -> tuple[pd.DataFrame, int]:
             base_c = (src_15m if (src_15m is not None and not src_15m.empty) else src_5m).copy()
@@ -1851,81 +1830,73 @@ with tabs[0]:
                     live_df.at[idx_last, "close"] = float(tick_px)
 
             ind_live = indicators(live_df, futures_df=st.session_state.get("fut_5m")).tail(120).copy().reset_index(drop=True)
-            ts_ist = pd.to_datetime(ind_live["timestamp"], utc=True, errors="coerce")
-            ind_live["unix_ist"] = (ts_ist.astype("int64") // 10**9) + 19800
-            ind_live = ind_live.dropna(subset=["unix_ist", "open", "high", "low", "close"]).drop_duplicates("unix_ist", keep="last")
+            pat_markers = detect_all_candlestick_markers(ind_live)
+            plot_df = ind_live.copy()
+            plot_df["ist"] = pd.to_datetime(plot_df["timestamp"], utc=True, errors="coerce").dt.tz_convert(IST)
+            unix_to_ist = {
+                int((pd.Timestamp(r["timestamp"]).tz_convert(IST).timestamp()) + 19800): r["ist"]
+                for _, r in plot_df.iterrows()
+                if pd.notna(r.get("timestamp"))
+            }
 
-            c_data, e9_d, e21_d, e50_d, v_d, stb_d, str_d = [], [], [], [], [], [], []
-            for _, r in ind_live.iterrows():
-                t_s = int(r["unix_ist"])
-                c_data.append({
-                    "time": t_s,
-                    "open": round(float(r["open"]), 2),
-                    "high": round(float(r["high"]), 2),
-                    "low": round(float(r["low"]), 2),
-                    "close": round(float(r["close"]), 2),
-                })
-                for col_n, arr_n in [
-                    ("ema_9", e9_d), ("ema_21", e21_d), ("ema_50", e50_d), ("vwap", v_d)
-                ]:
-                    if col_n in ind_live.columns and finite(r.get(col_n)):
-                        arr_n.append({"time": t_s, "value": round(float(r[col_n]), 2)})
-                if "supertrend" in ind_live.columns and finite(r.get("supertrend")):
-                    pt = {"time": t_s, "value": round(float(r["supertrend"]), 2)}
-                    if int(r.get("st_dir") or 1) == 1:
-                        stb_d.append(pt)
-                    else:
-                        str_d.append(pt)
+            fig = go.Figure(data=[
+                go.Candlestick(
+                    x=plot_df["ist"],
+                    open=plot_df["open"],
+                    high=plot_df["high"],
+                    low=plot_df["low"],
+                    close=plot_df["close"],
+                    name=f"NIFTY {chart_tf}",
+                ),
+                go.Scatter(x=plot_df["ist"], y=plot_df["ema_9"], name="EMA 9", line=dict(width=1.4, color="#2962ff")),
+                go.Scatter(x=plot_df["ist"], y=plot_df["ema_21"], name="EMA 21", line=dict(width=1.4, color="#ff6d00")),
+                go.Scatter(x=plot_df["ist"], y=plot_df["ema_50"], name="EMA 50", line=dict(width=1.3, color="#9c27b0")),
+                go.Scatter(x=plot_df["ist"], y=plot_df["vwap"], name="VWAP", line=dict(width=2.0, dash="dot", color="#e91e63")),
+                go.Scatter(x=plot_df["ist"], y=plot_df["supertrend"], name="Supertrend", line=dict(width=1.6, color="#00c853")),
+            ])
 
-            payload_m = _json_tv.dumps({
-                "candles": c_data, "ema9": e9_d, "ema21": e21_d, "ema50": e50_d,
-                "vwap": v_d, "st_bull": stb_d, "st_bear": str_d,
-            })
+            # Add candlestick pattern labels (BULL ENGULF, BEAR ENGULF, HAMMER, SHOOT STAR, etc.)
+            for idx_r, r_row in plot_df.iterrows():
+                t_u = int((pd.Timestamp(r_row["timestamp"]).timestamp()) + 19800)
+                m_hit = next((m for m in pat_markers if int(m.get("time", -1)) == t_u), None)
+                if m_hit:
+                    is_bull = str(m_hit.get("position")) == "belowBar"
+                    y_pos = float(r_row["low"]) if is_bull else float(r_row["high"])
+                    fig.add_annotation(
+                        x=r_row["ist"],
+                        y=y_pos,
+                        text=str(m_hit.get("text", "")),
+                        showarrow=True,
+                        arrowhead=2,
+                        arrowsize=1.0,
+                        arrowwidth=1.4,
+                        arrowcolor=str(m_hit.get("color", "#089981")),
+                        ax=0,
+                        ay=18 if is_bull else -18,
+                        font=dict(size=9.5, color=str(m_hit.get("color", "#089981")), family="sans-serif"),
+                        bgcolor="rgba(255,255,255,0.85)",
+                    )
 
-            tv_html = f"""
-            <!DOCTYPE html>
-            <html>
-            <head>
-              <meta charset="utf-8" />
-              <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
-              <style>
-                * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-                body {{ background: #ffffff; overflow: hidden; }}
-                #tv-main-box {{ width: 100%; height: 440px; border: 1px solid #e0e3eb; border-radius: 8px; touch-action: none; }}
-              </style>
-            </head>
-            <body>
-              <div id="tv-main-box"></div>
-              <script>
-                const D = {payload_m};
-                const el = document.getElementById("tv-main-box");
-                const chart = LightweightCharts.createChart(el, {{
-                  width: el.clientWidth,
-                  height: el.clientHeight,
-                  layout: {{ background: {{ type: "solid", color: "#ffffff" }}, textColor: "#131722", fontSize: 11 }},
-                  grid: {{ vertLines: {{ color: "#f0f3fa" }}, horzLines: {{ color: "#f0f3fa" }} }},
-                  rightPriceScale: {{ borderColor: "#e0e3eb", autoScale: true }},
-                  timeScale: {{ borderColor: "#e0e3eb", timeVisible: true, secondsVisible: false, rightOffset: 5 }},
-                  handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true }},
-                  handleScale: {{ axisPressedMouseMove: true, mouseWheel: true, pinch: true }},
-                }});
-                const cs = chart.addCandlestickSeries({{
-                  upColor: "#089981", downColor: "#f23645", borderVisible: false,
-                  wickUpColor: "#089981", wickDownColor: "#f23645",
-                }});
-                cs.setData(D.candles);
-                const l9 = chart.addLineSeries({{ color: "#2962ff", lineWidth: 1.4, priceLineVisible: false }}); l9.setData(D.ema9);
-                const l21 = chart.addLineSeries({{ color: "#ff6d00", lineWidth: 1.4, priceLineVisible: false }}); l21.setData(D.ema21);
-                const l50 = chart.addLineSeries({{ color: "#9c27b0", lineWidth: 1.2, priceLineVisible: false }}); l50.setData(D.ema50);
-                const lv = chart.addLineSeries({{ color: "#e91e63", lineWidth: 1.8, lineStyle: 2, priceLineVisible: false }}); lv.setData(D.vwap);
-                const sb = chart.addLineSeries({{ color: "#00c853", lineWidth: 1.6, priceLineVisible: false }}); sb.setData(D.st_bull);
-                const sr = chart.addLineSeries({{ color: "#ff1744", lineWidth: 1.6, priceLineVisible: false }}); sr.setData(D.st_bear);
-                window.addEventListener("resize", () => chart.applyOptions({{ width: el.clientWidth, height: el.clientHeight }}));
-              </script>
-            </body>
-            </html>
-            """
-            components.html(tv_html, height=446, scrolling=False)
+            if intv_min < 1440:
+                fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")])
+            fig.update_layout(
+                uirevision=f"main_chart_keep_view_{chart_tf}",
+                dragmode="pan",
+                xaxis_rangeslider_visible=False,
+                height=460,
+                margin=dict(l=10, r=10, t=28, b=10),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                yaxis=dict(tickformat=".2f", autorange=True),
+            )
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+                config={
+                    "scrollZoom": True,
+                    "displayModeBar": True,
+                    "modeBarButtonsToAdd": ["drawline", "eraseshape"],
+                },
+            )
 
         def _safe_draw_chart():
             try:
