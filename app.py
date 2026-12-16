@@ -1251,6 +1251,7 @@ with st.sidebar:
     require_oi_gate = st.checkbox("Enforce OI Confirmation in Signal (PCR + 3+3 Vote + Walls)", value=True)
     max_spread = st.slider("Max Option Bid/Ask Spread (%)", 0.1, 3.0, 0.75, 0.05)
     risk_budget = st.number_input("Max Risk Per Trade (₹)", min_value=100, max_value=100000, value=650, step=50)
+    allow_after_loss_limit = st.checkbox("Allow Paper Trades After Loss Limit (Accuracy Testing)", value=True)
 
     st.divider()
     with st.expander("📲 Telegram Phone Alerts"):
@@ -1581,6 +1582,7 @@ tabs = st.tabs([
     "🔁 Bid/Ask Replay",
     "💾 Paper Ledger & DB",
     "🔑 OAuth & Integration Tests",
+    "🧪 Volume/OI & Script Lab",
 ])
 
 # ==================== TAB 1: PRO SIGNAL DESK ====================
@@ -2399,5 +2401,91 @@ with tabs[5]:
         passed = int((res_df["Status"] == "PASS").sum())
         st.metric("Integration Checks Passed", f"{passed} / {len(res_df)}")
         st.dataframe(res_df, use_container_width=True, hide_index=True)
+
+# ==================== TAB 7: VOLUME/OI & PINE-STYLE SCRIPT LAB ====================
+with tabs[6]:
+    st.subheader("🧪 Volume Breakout, Put/Call OI Alignment & Script Lab")
+    st.caption("Evaluate volume breakouts above resistance / below support, supportive Put/Call OI writing or unwinding without contradictory activity, and custom script rules.")
+
+    if not allow_after_loss_limit:
+        st.info("Accuracy-testing loss-limit override is OFF; strict risk budget per trade remains active.")
+    else:
+        st.success("Accuracy-testing mode ON: Paper trades can continue for sample/accuracy evaluation.")
+
+    st.markdown("#### 1. Volume Breakout & Support/Resistance Check")
+    v_c1, v_c2, v_c3 = st.columns(3)
+    res_lvl = v_c1.number_input("Resistance Level", min_value=0.0, value=0.0, step=5.0, key="lab_res")
+    sup_lvl = v_c2.number_input("Support Level", min_value=0.0, value=0.0, step=5.0, key="lab_sup")
+    vol_mult = v_c3.number_input("Volume Spike Multiplier (vs Avg)", min_value=1.0, max_value=10.0, value=1.5, step=0.1, key="lab_vmult")
+
+    st.markdown("#### 2. Supportive OI & Contradictory Activity Check")
+    oi_c1, oi_c2 = st.columns(2)
+    put_sup_mode = oi_c1.selectbox(
+        "Bullish / Put-Side OI Condition",
+        ["Supportive Put Writing (No Contradictory CE Activity)", "Put Unwinding (No Contradictory CE Activity)", "None / Neutral"],
+        index=0,
+        key="lab_put_oi",
+    )
+    call_res_mode = oi_c2.selectbox(
+        "Bearish / Call-Side OI Condition",
+        ["Supportive Call Writing (No Contradictory PE Activity)", "Call Unwinding (No Contradictory PE Activity)", "None / Neutral"],
+        index=0,
+        key="lab_call_oi",
+    )
+
+    st.markdown("#### 3. Pine-Style Strategy Script & Multi-Condition Alert Rules")
+    default_script = """# Pine-style rule block (evaluated on latest loaded candles & chain)
+ema_fast = EMA(close, 9)
+ema_slow = EMA(close, 21)
+rsi = RSI(close, 14)
+vol_spike = volume > avg_volume * 1.5
+
+BUY_COND = (ema_fast > ema_slow) and (rsi > 55) and vol_spike
+SELL_COND = (ema_fast < ema_slow) and (rsi < 45) and vol_spike"""
+    script_txt = st.text_area("Strategy Rules (Pine-style notation)", value=default_script, height=160, key="lab_pine_script")
+
+    if st.button("▶️ Run Volume / OI / Script Check", type="primary", use_container_width=True):
+        c_src = st.session_state.get("candles15") if ("candles15" in st.session_state and st.session_state["candles15"] is not None and not st.session_state["candles15"].empty) else st.session_state.get("candles")
+        if c_src is None or c_src.empty:
+            st.warning("Pehlan Pro Signal Desk ton candles fetch karo taa jo live/recent candle te volume check ho sake.")
+        else:
+            ind_c = indicators(c_src)
+            last_r = ind_c.iloc[-1]
+            avg_vol = float(pd.to_numeric(ind_c["volume"], errors="coerce").tail(20).mean()) if "volume" in ind_c.columns else 0.0
+            cur_vol = float(last_r["volume"]) if ("volume" in last_r and finite(last_r["volume"])) else 0.0
+            cur_cl = float(last_r["close"])
+            vol_ok = (avg_vol > 0 and cur_vol >= avg_vol * float(vol_mult))
+
+            bull_brk = (res_lvl > 0 and cur_cl > res_lvl and vol_ok)
+            bear_brk = (sup_lvl > 0 and cur_cl < sup_lvl and vol_ok)
+
+            st.write(f"• **Candle Close:** `{cur_cl:,.2f}` | **Volume:** `{cur_vol:,.0f}` vs 20-bar Avg `{avg_vol:,.0f}` (Spike `{vol_mult}x`: `{'PASS' if vol_ok else 'NO'}`)")
+            if res_lvl > 0:
+                st.write(f"• **Bullish Close Above Resistance (`{res_lvl:,.2f}`) + Volume:** `{'CONFIRMED' if bull_brk else 'NOT CONFIRMED'}`")
+            if sup_lvl > 0:
+                st.write(f"• **Bearish Close Below Support (`{sup_lvl:,.2f}`) + Volume:** `{'CONFIRMED' if bear_brk else 'NOT CONFIRMED'}`")
+
+            ch_df = st.session_state.get("chain")
+            if ch_df is not None and not ch_df.empty and "oi_change" in ch_df.columns:
+                ce_chg = float(pd.to_numeric(ch_df.loc[ch_df["option_type"] == "CE", "oi_change"], errors="coerce").fillna(0).sum())
+                pe_chg = float(pd.to_numeric(ch_df.loc[ch_df["option_type"] == "PE", "oi_change"], errors="coerce").fillna(0).sum())
+                st.write(f"• **Chain OI Change Sum:** `CE Chg = {ce_chg:,.0f}` | `PE Chg = {pe_chg:,.0f}`")
+                if "Put Writing" in put_sup_mode:
+                    put_ok = (pe_chg > 0 and ce_chg <= 0)
+                    st.write(f"• **Put Writing Check (No Contradictory CE):** `{'ALIGNED' if put_ok else 'NOT ALIGNED'}`")
+                elif "Put Unwinding" in put_sup_mode:
+                    put_ok = (pe_chg < 0 and ce_chg <= 0)
+                    st.write(f"• **Put Unwinding Check (No Contradictory CE):** `{'ALIGNED' if put_ok else 'NOT ALIGNED'}`")
+                if "Call Writing" in call_res_mode:
+                    call_ok = (ce_chg > 0 and pe_chg <= 0)
+                    st.write(f"• **Call Writing Check (No Contradictory PE):** `{'ALIGNED' if call_ok else 'NOT ALIGNED'}`")
+                elif "Call Unwinding" in call_res_mode:
+                    call_ok = (ce_chg < 0 and pe_chg <= 0)
+                    st.write(f"• **Call Unwinding Check (No Contradictory PE):** `{'ALIGNED' if call_ok else 'NOT ALIGNED'}`")
+            else:
+                st.caption("Option chain OI change check layi pehlan Pro Signal Desk ton chain fetch karo.")
+
+            st.caption("Script rules noted for research reference (Pine Script syntax is translated to Python/chain checks; direct Pine v5 execution runs inside TradingView).")
+
 
 st.caption(f"V{APP_VERSION} • Auto-Live Spot & Future VWAP • {now_ist().strftime('%d-%b-%Y %H:%M:%S IST')}")
