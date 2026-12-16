@@ -1289,6 +1289,132 @@ fut_meta_global = resolve_nearest_nifty_future() if (consent and client) else No
 if fut_meta_global:
     st.session_state["fut_meta"] = fut_meta_global
 
+
+
+def render_fut_vwap_mini_chart(
+    fut_5m: pd.DataFrame | None,
+    fut_ltp: float,
+    fut_vwap: float,
+    spot_ltp: float,
+    spot_open: float | None = None,
+    fut_sym: str = "NIFTY FUT",
+):
+    """
+    Renders a compact, lightweight intraday line chart showing:
+    - Future price line vs. Future VWAP line (and how far Future is above/below VWAP)
+    - Current Future price, VWAP value, and NIFTY 50 distance vs. intraday session open & VWAP.
+    """
+    history_key = f"fut_vwap_hist_{now_ist().date().isoformat()}"
+    hist = list(st.session_state.get(history_key) or [])
+
+    # Seed from intraday fut_5m candles if available
+    if fut_5m is not None and not fut_5m.empty and {"timestamp", "high", "low", "close", "volume"}.issubset(fut_5m.columns):
+        f_df = fut_5m.copy()
+        f_df["timestamp"] = pd.to_datetime(f_df["timestamp"], utc=True, errors="coerce")
+        f_df = f_df.dropna(subset=["timestamp"]).sort_values("timestamp")
+        today_ist = now_ist().date()
+        f_day = f_df[f_df["timestamp"].dt.tz_convert(IST).dt.date == today_ist]
+        if not f_day.empty:
+            tp = (pd.to_numeric(f_day["high"], errors="coerce") + pd.to_numeric(f_day["low"], errors="coerce") + pd.to_numeric(f_day["close"], errors="coerce")) / 3.0
+            vol = pd.to_numeric(f_day["volume"], errors="coerce").fillna(0.0)
+            c_pv = (tp * vol).cumsum()
+            c_vol = vol.cumsum()
+            seeded = []
+            for ts_v, cl_v, pv_v, v_v in zip(f_day["timestamp"], f_day["close"], c_pv, c_vol):
+                if finite(cl_v) and finite(pv_v) and float(v_v) > 0:
+                    seeded.append({
+                        "time_ist": ts_v.tz_convert(IST).strftime("%H:%M"),
+                        "fut_px": round(float(cl_v), 2),
+                        "vwap_px": round(float(pv_v) / float(v_v), 2),
+                    })
+            if seeded:
+                hist = seeded[-45:]
+
+    t_now_str = now_ist().strftime("%H:%M:%S")
+    if finite(fut_ltp) and float(fut_ltp) > 0 and finite(fut_vwap) and float(fut_vwap) > 0:
+        last_pt = {
+            "time_ist": t_now_str,
+            "fut_px": round(float(fut_ltp), 2),
+            "vwap_px": round(float(fut_vwap), 2),
+        }
+        if hist and hist[-1]["time_ist"] == t_now_str:
+            hist[-1] = last_pt
+        else:
+            hist = (hist + [last_pt])[-50:]
+
+    st.session_state[history_key] = hist
+
+    fut_vs_vwap = round(float(fut_ltp) - float(fut_vwap), 2) if (finite(fut_ltp) and finite(fut_vwap)) else np.nan
+    fut_pos_lbl = (
+        f"Future VWAP to {fut_vs_vwap:+.2f} pts ({'Upar' if fut_vs_vwap > 0 else 'Niche'})"
+        if finite(fut_vs_vwap)
+        else "Calculating..."
+    )
+
+    sess_ref = spot_open
+    if sess_ref is None and "candles" in st.session_state and not st.session_state["candles"].empty:
+        c_df = st.session_state["candles"]
+        today_ist = now_ist().date()
+        c_day = c_df[c_df["timestamp"].dt.tz_convert(IST).dt.date == today_ist]
+        if not c_day.empty:
+            sess_ref = float(c_day.iloc[0]["open"])
+    if sess_ref is None or not finite(sess_ref) or float(sess_ref) <= 0:
+        sess_ref = float(fut_vwap) if (finite(fut_vwap) and float(fut_vwap) > 0) else np.nan
+
+    nifty_vs_sess = round(float(spot_ltp) - float(sess_ref), 2) if (finite(spot_ltp) and finite(sess_ref)) else np.nan
+    nifty_vs_vwap = round(float(spot_ltp) - float(fut_vwap), 2) if (finite(spot_ltp) and finite(fut_vwap)) else np.nan
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric(
+        f"{fut_sym} Price",
+        f"{fut_ltp:,.2f}" if finite(fut_ltp) else "N/A",
+        f"{fut_vs_vwap:+.2f} vs VWAP" if finite(fut_vs_vwap) else "Waiting",
+    )
+    m2.metric(
+        "VWAP Level",
+        f"{fut_vwap:,.2f}" if finite(fut_vwap) else "N/A",
+        fut_pos_lbl if finite(fut_vs_vwap) else "Live",
+    )
+    m3.metric(
+        "NIFTY 50 vs Session",
+        f"{nifty_vs_sess:+.2f} pts" if finite(nifty_vs_sess) else "N/A",
+        f"{nifty_vs_vwap:+.2f} vs Fut VWAP" if finite(nifty_vs_vwap) else "Live",
+    )
+
+    if len(hist) >= 2:
+        h_df = pd.DataFrame(hist)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(
+            x=h_df["time_ist"],
+            y=h_df["fut_px"],
+            mode="lines",
+            name=f"{fut_sym} Price",
+            line=dict(width=2.2, color="#2962ff"),
+        ))
+        fig.add_trace(go.Scatter(
+            x=h_df["time_ist"],
+            y=h_df["vwap_px"],
+            mode="lines",
+            name="VWAP Line",
+            line=dict(width=2.0, dash="dash", color="#e91e63"),
+        ))
+        fig.update_layout(
+            height=190,
+            margin=dict(l=8, r=8, t=10, b=8),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            xaxis=dict(showgrid=False),
+            yaxis=dict(showgrid=True, gridcolor="#f0f3fa", autorange=True),
+        )
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    else:
+        st.caption(
+            f"Summary: {fut_sym} `{fut_ltp:,.2f}` | VWAP `{fut_vwap:,.2f}` | "
+            f"Future vs VWAP `{fut_vs_vwap:+.2f}` | NIFTY 50 vs Session `{nifty_vs_sess:+.2f}`"
+            if (finite(fut_ltp) and finite(fut_vwap) and finite(nifty_vs_sess))
+            else "Live data collect ho reha hai — thode hi seconds vich chart te distance update ho jaange."
+        )
+
+
 # -------------------- LIVE AUTO-UPDATING TICKER BAR (SPOT + CURRENT MONTH FUTURE VWAP) --------------------
 def render_live_ticker_bar():
     if not (consent and client):
@@ -1362,6 +1488,15 @@ def render_live_ticker_bar():
         value=f"{fut_vwap:,.2f}" if finite(fut_vwap) else "Fetching...",
         delta=vwap_delta,
     )
+    with st.container(border=True):
+        render_fut_vwap_mini_chart(
+            fut_5m=st.session_state.get("fut_5m"),
+            fut_ltp=fut_ltp,
+            fut_vwap=fut_vwap,
+            spot_ltp=spot_ltp,
+            spot_open=float(spot_t.get("cp") or 0.0) if float(spot_t.get("cp") or 0.0) > 0 else None,
+            fut_sym=fut_sym,
+        )
     t3.metric(
         label="⚡ Live Feed",
         value="WS V3 LIVE" if ws_stat["ticks_received"] > 0 else "AUTO-QUOTE",
