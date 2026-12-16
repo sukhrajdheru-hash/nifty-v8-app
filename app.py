@@ -1301,7 +1301,8 @@ def render_fut_vwap_mini_chart(
 ):
     """
     Renders a compact 15-minute intraday line chart showing Nifty 50 (Spot), Nifty 50 Fut,
-    and 15m-resampled session VWAP (hlc3), with directional gap arrows:
+    and 15m-resampled session VWAP (hlc3), with exact point prices (no '25.85k' shorthand)
+    and directional gap arrows:
     - VWAP above Nifty 50 -> Red arrow pointing UP from Nifty 50 toward VWAP
     - VWAP below Nifty 50 -> Green arrow pointing DOWN from VWAP toward Nifty 50
     """
@@ -1380,7 +1381,7 @@ def render_fut_vwap_mini_chart(
         if hist and hist[-1]["time_ist"] == t_now_str:
             hist[-1] = last_pt
         else:
-            hist = (hist + [last_pt])[-45:]
+            hist = (hist + [last_pt])[-50:]
 
     st.session_state[history_key] = hist
 
@@ -1433,7 +1434,8 @@ def render_fut_vwap_mini_chart(
             fig.add_trace(go.Scatter(
                 x=h_df["time_ist"],
                 y=pd.to_numeric(h_df["spot_px"], errors="coerce"),
-                mode="lines",
+                mode="lines+markers",
+                marker=dict(size=4),
                 name="Nifty 50",
                 connectgaps=True,
                 line=dict(width=2.2, color="#131722"),
@@ -1441,7 +1443,8 @@ def render_fut_vwap_mini_chart(
         fig.add_trace(go.Scatter(
             x=h_df["time_ist"],
             y=pd.to_numeric(h_df["fut_px"], errors="coerce"),
-            mode="lines",
+            mode="lines+markers",
+            marker=dict(size=4),
             name="Nifty 50 Fut (15m)",
             line=dict(width=2.2, color="#2962ff"),
         ))
@@ -1493,7 +1496,7 @@ def render_fut_vwap_mini_chart(
             margin=dict(l=8, r=8, t=10, b=8),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
             xaxis=dict(showgrid=False),
-            yaxis=dict(showgrid=True, gridcolor="#f0f3fa", autorange=True),
+            yaxis=dict(showgrid=True, gridcolor="#f0f3fa", autorange=True, tickformat=".0f"),
         )
         st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
     else:
@@ -1833,55 +1836,105 @@ with tabs[0]:
         k7.metric("PDH / PDL", f"{prev_day['pdh']:.0f} / {prev_day['pdl']:.0f}" if prev_day else "N/A")
         k8.metric("15m ORB H/L", f"{orb['orb_high']:.0f} / {orb['orb_low']:.0f}" if orb else "N/A")
 
-        # Unified Upstox / TradingView Lightweight Live Tick Chart (All Indicators + Candlestick Patterns)
-        tf_col1, tf_col2 = st.columns([1.4, 2.6])
-        chart_tf = tf_col1.radio("Chart Timeframe", ["5m", "15m"], index=0, horizontal=True, key="tv_chart_tf")
-        tf_col2.caption("Live Tick-by-Tick Candle + EMA 9/21/50 + Futures VWAP + Supertrend + BB + PDH/PDL/ORB/OI Walls + Candlestick Patterns")
+        # Unified Interactive Main Chart (Default 15m · Options: 15m / 30m / 1h / 1d · Free Pan & Zoom)
+        tf_col1, tf_col2 = st.columns([1.8, 2.2])
+        chart_tf = tf_col1.radio("Chart Timeframe", ["15m", "30m", "1h", "1d"], index=0, horizontal=True, key="main_chart_tf_15m")
+        tf_col2.caption("Pan & Zoom naal hath/finger rahi chalao (auto-reset nahi hovega) · Default: 15m")
+
+        def _build_tf_candles(src_5m: pd.DataFrame, src_15m: pd.DataFrame | None, tf_sel: str) -> tuple[pd.DataFrame, int]:
+            if tf_sel == "15m":
+                if src_15m is not None and not src_15m.empty:
+                    return src_15m.copy(), 15
+                base_c = src_5m.copy()
+                base_c["timestamp"] = pd.to_datetime(base_c["timestamp"], utc=True, errors="coerce")
+                g = base_c.dropna(subset=["timestamp"]).set_index("timestamp").resample("15min", label="left", closed="left").agg({
+                    "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
+                }).dropna(subset=["open", "close"]).reset_index()
+                return g, 15
+            if tf_sel == "30m":
+                base_c = (src_15m if (src_15m is not None and not src_15m.empty) else src_5m).copy()
+                base_c["timestamp"] = pd.to_datetime(base_c["timestamp"], utc=True, errors="coerce")
+                g = base_c.dropna(subset=["timestamp"]).set_index("timestamp").resample("30min", label="left", closed="left").agg({
+                    "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
+                }).dropna(subset=["open", "close"]).reset_index()
+                return g, 30
+            if tf_sel == "1h":
+                base_c = (src_15m if (src_15m is not None and not src_15m.empty) else src_5m).copy()
+                base_c["timestamp"] = pd.to_datetime(base_c["timestamp"], utc=True, errors="coerce")
+                g = base_c.dropna(subset=["timestamp"]).set_index("timestamp").resample("60min", label="left", closed="left").agg({
+                    "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
+                }).dropna(subset=["open", "close"]).reset_index()
+                return g, 60
+            # 1d
+            base_c = (src_15m if (src_15m is not None and not src_15m.empty) else src_5m).copy()
+            base_c["timestamp"] = pd.to_datetime(base_c["timestamp"], utc=True, errors="coerce")
+            g = base_c.dropna(subset=["timestamp"]).set_index("timestamp").resample("1D", label="left", closed="left").agg({
+                "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
+            }).dropna(subset=["open", "close"]).reset_index()
+            return g, 1440
 
         def _draw_live_tv_chart():
-            is_15m = (chart_tf == "15m")
-            intv_min = 15 if is_15m else 5
-            base_df = st.session_state.get("candles15") if is_15m else st.session_state.get("candles")
+            src_5 = st.session_state.get("candles")
+            if src_5 is None or src_5.empty:
+                src_5 = df
+            src_15 = st.session_state.get("candles15")
+            base_df, intv_min = _build_tf_candles(src_5, src_15, chart_tf)
             if base_df is None or base_df.empty:
                 base_df = df
 
-            # Pull latest millisecond WebSocket V3 tick (or fast quote) and merge into active forming candle
             ws_latest = ws_mgr.get_latest_ticks()
             ws_spot_node = ws_latest.get(underlying) or {}
             tick_px = float(ws_spot_node.get("ltp") or st.session_state.get("live_spot_ltp") or base_df.iloc[-1]["close"])
 
-            live_df = merge_live_tick_into_candles(base_df, tick_px, interval_minutes=intv_min)
-            ind_live = indicators(live_df, futures_df=st.session_state.get("fut_5m"))
-            pat_markers = detect_all_candlestick_markers(ind_live)
-            pdc_val = prev_day.get("pdc") if prev_day else None
-
-            if HAS_TV_CHART:
-                render_upstox_tv_chart(
-                    ind_live,
-                    timeframe_label=str(intv_min),
-                    interval_minutes=intv_min,
-                    live_spot=tick_px,
-                    prev_close=pdc_val,
-                    markers=pat_markers,
-                    prev_day=prev_day,
-                    orb=orb,
-                    call_wall=oi_box.get("call_wall"),
-                    put_wall=oi_box.get("put_wall"),
-                    height=480,
-                )
+            if intv_min <= 60:
+                live_df = merge_live_tick_into_candles(base_df, tick_px, interval_minutes=intv_min)
             else:
-                plot_df = ind_live.tail(75).copy()
-                plot_df["ist"] = plot_df["timestamp"].dt.tz_convert(IST)
-                fig = go.Figure(data=[
-                    go.Candlestick(x=plot_df["ist"], open=plot_df["open"], high=plot_df["high"], low=plot_df["low"], close=plot_df["close"], name=f"NIFTY {chart_tf}"),
-                    go.Scatter(x=plot_df["ist"], y=plot_df["ema_9"], name="EMA 9", line=dict(width=1.3)),
-                    go.Scatter(x=plot_df["ist"], y=plot_df["ema_21"], name="EMA 21", line=dict(width=1.3)),
-                    go.Scatter(x=plot_df["ist"], y=plot_df["vwap"], name="Futures VWAP", line=dict(width=2, dash="dot")),
-                    go.Scatter(x=plot_df["ist"], y=plot_df["supertrend"], name="Supertrend", line=dict(width=1.5, color="#00c853")),
-                ])
+                live_df = base_df.copy()
+                if finite(tick_px) and float(tick_px) > 0 and not live_df.empty:
+                    idx_last = len(live_df) - 1
+                    live_df.at[idx_last, "high"] = max(float(live_df.at[idx_last, "high"]), float(tick_px))
+                    live_df.at[idx_last, "low"] = min(float(live_df.at[idx_last, "low"]), float(tick_px))
+                    live_df.at[idx_last, "close"] = float(tick_px)
+
+            ind_live = indicators(live_df, futures_df=st.session_state.get("fut_5m"))
+            plot_df = ind_live.tail(120).copy()
+            plot_df["ist"] = pd.to_datetime(plot_df["timestamp"], utc=True, errors="coerce").dt.tz_convert(IST)
+
+            fig = go.Figure(data=[
+                go.Candlestick(
+                    x=plot_df["ist"],
+                    open=plot_df["open"],
+                    high=plot_df["high"],
+                    low=plot_df["low"],
+                    close=plot_df["close"],
+                    name=f"NIFTY {chart_tf}",
+                ),
+                go.Scatter(x=plot_df["ist"], y=plot_df["ema_9"], name="EMA 9", line=dict(width=1.4, color="#2962ff")),
+                go.Scatter(x=plot_df["ist"], y=plot_df["ema_21"], name="EMA 21", line=dict(width=1.4, color="#ff6d00")),
+                go.Scatter(x=plot_df["ist"], y=plot_df["ema_50"], name="EMA 50", line=dict(width=1.3, color="#9c27b0")),
+                go.Scatter(x=plot_df["ist"], y=plot_df["vwap"], name="VWAP", line=dict(width=2.0, dash="dot", color="#e91e63")),
+                go.Scatter(x=plot_df["ist"], y=plot_df["supertrend"], name="Supertrend", line=dict(width=1.6, color="#00c853")),
+            ])
+            if intv_min < 1440:
                 fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[15.5, 9.25], pattern="hour")])
-                fig.update_layout(xaxis_rangeslider_visible=False, height=420, margin=dict(l=10, r=10, t=25, b=10))
-                st.plotly_chart(fig, use_container_width=True)
+            fig.update_layout(
+                uirevision=f"main_chart_zoom_pan_{chart_tf}",
+                dragmode="pan",
+                xaxis_rangeslider_visible=False,
+                height=450,
+                margin=dict(l=10, r=10, t=28, b=10),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                yaxis=dict(tickformat=".2f", autorange=True),
+            )
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+                config={
+                    "scrollZoom": True,
+                    "displayModeBar": True,
+                    "modeBarButtonsToAdd": ["drawline", "eraseshape"],
+                },
+            )
 
         def _safe_draw_chart():
             try:
