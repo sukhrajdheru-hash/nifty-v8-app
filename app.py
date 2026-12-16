@@ -1300,14 +1300,14 @@ def render_fut_vwap_mini_chart(
     fut_sym: str = "NIFTY FUT",
 ):
     """
-    Renders a compact, lightweight intraday line chart showing:
-    - Future price line vs. Future VWAP line (and how far Future is above/below VWAP)
-    - Current Future price, VWAP value, and NIFTY 50 distance vs. intraday session open & VWAP.
+    Renders a compact intraday line chart showing Nifty 50 (Spot), Nifty 50 Fut,
+    and VWAP (hlc3 session), with directional gap arrows:
+    - VWAP above Nifty 50 -> Red arrow pointing UP from Nifty 50 toward VWAP
+    - VWAP below Nifty 50 -> Green arrow pointing DOWN from VWAP toward Nifty 50
     """
     history_key = f"fut_vwap_hist_{now_ist().date().isoformat()}"
     hist = list(st.session_state.get(history_key) or [])
 
-    # Seed from intraday fut_5m candles if available
     if fut_5m is not None and not fut_5m.empty and {"timestamp", "high", "low", "close", "volume"}.issubset(fut_5m.columns):
         f_df = fut_5m.copy()
         f_df["timestamp"] = pd.to_datetime(f_df["timestamp"], utc=True, errors="coerce")
@@ -1315,7 +1315,11 @@ def render_fut_vwap_mini_chart(
         today_ist = now_ist().date()
         f_day = f_df[f_df["timestamp"].dt.tz_convert(IST).dt.date == today_ist]
         if not f_day.empty:
-            tp = (pd.to_numeric(f_day["high"], errors="coerce") + pd.to_numeric(f_day["low"], errors="coerce") + pd.to_numeric(f_day["close"], errors="coerce")) / 3.0
+            tp = (
+                pd.to_numeric(f_day["high"], errors="coerce")
+                + pd.to_numeric(f_day["low"], errors="coerce")
+                + pd.to_numeric(f_day["close"], errors="coerce")
+            ) / 3.0
             vol = pd.to_numeric(f_day["volume"], errors="coerce").fillna(0.0)
             c_pv = (tp * vol).cumsum()
             c_vol = vol.cumsum()
@@ -1326,6 +1330,7 @@ def render_fut_vwap_mini_chart(
                         "time_ist": ts_v.tz_convert(IST).strftime("%H:%M"),
                         "fut_px": round(float(cl_v), 2),
                         "vwap_px": round(float(pv_v) / float(v_v), 2),
+                        "spot_px": round(float(spot_ltp), 2) if (finite(spot_ltp) and float(spot_ltp) > 0) else round(float(cl_v), 2),
                     })
             if seeded:
                 hist = seeded[-45:]
@@ -1336,6 +1341,7 @@ def render_fut_vwap_mini_chart(
             "time_ist": t_now_str,
             "fut_px": round(float(fut_ltp), 2),
             "vwap_px": round(float(fut_vwap), 2),
+            "spot_px": round(float(spot_ltp), 2) if (finite(spot_ltp) and float(spot_ltp) > 0) else round(float(fut_ltp), 2),
         }
         if hist and hist[-1]["time_ist"] == t_now_str:
             hist[-1] = last_pt
@@ -1345,11 +1351,7 @@ def render_fut_vwap_mini_chart(
     st.session_state[history_key] = hist
 
     fut_vs_vwap = round(float(fut_ltp) - float(fut_vwap), 2) if (finite(fut_ltp) and finite(fut_vwap)) else np.nan
-    fut_pos_lbl = (
-        f"Future VWAP to {fut_vs_vwap:+.2f} pts ({'Upar' if fut_vs_vwap > 0 else 'Niche'})"
-        if finite(fut_vs_vwap)
-        else "Calculating..."
-    )
+    vwap_vs_spot = round(float(fut_vwap) - float(spot_ltp), 2) if (finite(fut_vwap) and finite(spot_ltp) and float(spot_ltp) > 0) else np.nan
 
     sess_ref = spot_open
     if sess_ref is None and "candles" in st.session_state and not st.session_state["candles"].empty:
@@ -1362,7 +1364,16 @@ def render_fut_vwap_mini_chart(
         sess_ref = float(fut_vwap) if (finite(fut_vwap) and float(fut_vwap) > 0) else np.nan
 
     nifty_vs_sess = round(float(spot_ltp) - float(sess_ref), 2) if (finite(spot_ltp) and finite(sess_ref)) else np.nan
-    nifty_vs_vwap = round(float(spot_ltp) - float(fut_vwap), 2) if (finite(spot_ltp) and finite(fut_vwap)) else np.nan
+
+    if finite(vwap_vs_spot):
+        if vwap_vs_spot > 0:
+            dir_badge = f"🔴 Red Arrow ↑: VWAP Nifty 50 to +{vwap_vs_spot:.2f} pts Upar"
+        elif vwap_vs_spot < 0:
+            dir_badge = f"🟢 Green Arrow ↓: VWAP Nifty 50 to {vwap_vs_spot:.2f} pts Niche (Buy Side)"
+        else:
+            dir_badge = "⚪ VWAP == Nifty 50 (0.00 pts)"
+    else:
+        dir_badge = "⏳ Live VWAP / Nifty 50 data di udeek"
 
     m1, m2, m3 = st.columns(3)
     m1.metric(
@@ -1371,35 +1382,82 @@ def render_fut_vwap_mini_chart(
         f"{fut_vs_vwap:+.2f} vs VWAP" if finite(fut_vs_vwap) else "Waiting",
     )
     m2.metric(
-        "VWAP Level",
+        "VWAP (hlc3)",
         f"{fut_vwap:,.2f}" if finite(fut_vwap) else "N/A",
-        fut_pos_lbl if finite(fut_vs_vwap) else "Live",
+        f"{vwap_vs_spot:+.2f} vs Nifty 50" if finite(vwap_vs_spot) else "Live",
     )
     m3.metric(
-        "NIFTY 50 vs Session",
+        "Nifty 50 vs Session",
         f"{nifty_vs_sess:+.2f} pts" if finite(nifty_vs_sess) else "N/A",
-        f"{nifty_vs_vwap:+.2f} vs Fut VWAP" if finite(nifty_vs_vwap) else "Live",
+        f"Spot {spot_ltp:,.2f}" if (finite(spot_ltp) and float(spot_ltp) > 0) else "Live",
     )
+    st.caption(dir_badge)
 
     if len(hist) >= 2:
         h_df = pd.DataFrame(hist)
         fig = go.Figure()
+        if "spot_px" in h_df.columns and h_df["spot_px"].nunique() > 1:
+            fig.add_trace(go.Scatter(
+                x=h_df["time_ist"],
+                y=h_df["spot_px"],
+                mode="lines",
+                name="Nifty 50",
+                line=dict(width=2.0, color="#131722"),
+            ))
         fig.add_trace(go.Scatter(
             x=h_df["time_ist"],
             y=h_df["fut_px"],
             mode="lines",
-            name=f"{fut_sym} Price",
+            name="Nifty 50 Fut",
             line=dict(width=2.2, color="#2962ff"),
         ))
         fig.add_trace(go.Scatter(
             x=h_df["time_ist"],
             y=h_df["vwap_px"],
             mode="lines",
-            name="VWAP Line",
-            line=dict(width=2.0, dash="dash", color="#e91e63"),
+            name="VWAP",
+            line=dict(width=2.0, color="#e91e63"),
         ))
+
+        x_end = h_df["time_ist"].iloc[-1]
+        if finite(spot_ltp) and float(spot_ltp) > 0 and finite(fut_vwap) and float(fut_vwap) > 0:
+            if float(fut_vwap) > float(spot_ltp):
+                # VWAP is above Nifty 50 -> Red arrow from Nifty 50 pointing UP toward VWAP
+                fig.add_annotation(
+                    x=x_end,
+                    y=float(fut_vwap),
+                    ax=x_end,
+                    ay=float(spot_ltp),
+                    xref="x",
+                    yref="y",
+                    axref="x",
+                    ayref="y",
+                    showarrow=True,
+                    arrowhead=2,
+                    arrowsize=1.2,
+                    arrowwidth=2.4,
+                    arrowcolor="#d32f2f",
+                )
+            elif float(fut_vwap) < float(spot_ltp):
+                # VWAP is below Nifty 50 -> Green arrow from VWAP pointing DOWN toward Nifty 50
+                fig.add_annotation(
+                    x=x_end,
+                    y=float(spot_ltp),
+                    ax=x_end,
+                    ay=float(fut_vwap),
+                    xref="x",
+                    yref="y",
+                    axref="x",
+                    ayref="y",
+                    showarrow=True,
+                    arrowhead=2,
+                    arrowsize=1.2,
+                    arrowwidth=2.4,
+                    arrowcolor="#089981",
+                )
+
         fig.update_layout(
-            height=190,
+            height=210,
             margin=dict(l=8, r=8, t=10, b=8),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
             xaxis=dict(showgrid=False),
@@ -1408,10 +1466,10 @@ def render_fut_vwap_mini_chart(
         st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
     else:
         st.caption(
-            f"Summary: {fut_sym} `{fut_ltp:,.2f}` | VWAP `{fut_vwap:,.2f}` | "
-            f"Future vs VWAP `{fut_vs_vwap:+.2f}` | NIFTY 50 vs Session `{nifty_vs_sess:+.2f}`"
+            f"Nifty 50 `{spot_ltp:,.2f}` | Fut `{fut_ltp:,.2f}` | VWAP `{fut_vwap:,.2f}` | "
+            f"VWAP vs Nifty 50 `{vwap_vs_spot:+.2f}` | Nifty 50 vs Session `{nifty_vs_sess:+.2f}`"
             if (finite(fut_ltp) and finite(fut_vwap) and finite(nifty_vs_sess))
-            else "Live data collect ho reha hai — thode hi seconds vich chart te distance update ho jaange."
+            else "Live data collect ho reha hai — thode hi seconds vich chart te arrows update ho jaange."
         )
 
 
