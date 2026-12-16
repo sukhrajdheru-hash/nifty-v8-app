@@ -1300,53 +1300,87 @@ def render_fut_vwap_mini_chart(
     fut_sym: str = "NIFTY FUT",
 ):
     """
-    Renders a compact intraday line chart showing Nifty 50 (Spot), Nifty 50 Fut,
-    and VWAP (hlc3 session), with directional gap arrows:
+    Renders a compact 15-minute intraday line chart showing Nifty 50 (Spot), Nifty 50 Fut,
+    and 15m-resampled session VWAP (hlc3), with directional gap arrows:
     - VWAP above Nifty 50 -> Red arrow pointing UP from Nifty 50 toward VWAP
     - VWAP below Nifty 50 -> Green arrow pointing DOWN from VWAP toward Nifty 50
     """
-    history_key = f"fut_vwap_hist_{now_ist().date().isoformat()}"
-    hist = list(st.session_state.get(history_key) or [])
+    today_str = now_ist().date().isoformat()
+    history_key = f"fut_vwap_15m_hist_{today_str}"
+    spot_log_key = f"nifty_spot_15m_hist_{today_str}"
 
+    spot_log: dict[str, float] = dict(st.session_state.get(spot_log_key) or {})
+    if "candles15" in st.session_state and st.session_state["candles15"] is not None and not st.session_state["candles15"].empty:
+        c15_df = st.session_state["candles15"].copy()
+        c15_df["timestamp"] = pd.to_datetime(c15_df["timestamp"], utc=True, errors="coerce")
+        c15_df = c15_df.dropna(subset=["timestamp"]).sort_values("timestamp")
+        c15_day = c15_df[c15_df["timestamp"].dt.tz_convert(IST).dt.date == now_ist().date()]
+        for ts_c, cl_c in zip(c15_day["timestamp"], c15_day["close"]):
+            if finite(cl_c) and float(cl_c) > 0:
+                spot_log[ts_c.tz_convert(IST).strftime("%H:%M")] = round(float(cl_c), 2)
+    elif "candles" in st.session_state and st.session_state["candles"] is not None and not st.session_state["candles"].empty:
+        c5_df = st.session_state["candles"].copy()
+        c5_df["timestamp"] = pd.to_datetime(c5_df["timestamp"], utc=True, errors="coerce")
+        c5_df = c5_df.dropna(subset=["timestamp"]).sort_values("timestamp")
+        c5_day = c5_df[c5_df["timestamp"].dt.tz_convert(IST).dt.date == now_ist().date()]
+        for ts_c, cl_c in zip(c5_day["timestamp"], c5_day["close"]):
+            if finite(cl_c) and float(cl_c) > 0:
+                spot_log[ts_c.tz_convert(IST).strftime("%H:%M")] = round(float(cl_c), 2)
+
+    t_now_str = now_ist().strftime("%H:%M:%S")
+    if finite(spot_ltp) and float(spot_ltp) > 0:
+        spot_log[t_now_str] = round(float(spot_ltp), 2)
+    st.session_state[spot_log_key] = spot_log
+
+    hist = list(st.session_state.get(history_key) or [])
     if fut_5m is not None and not fut_5m.empty and {"timestamp", "high", "low", "close", "volume"}.issubset(fut_5m.columns):
         f_df = fut_5m.copy()
         f_df["timestamp"] = pd.to_datetime(f_df["timestamp"], utc=True, errors="coerce")
         f_df = f_df.dropna(subset=["timestamp"]).sort_values("timestamp")
-        today_ist = now_ist().date()
-        f_day = f_df[f_df["timestamp"].dt.tz_convert(IST).dt.date == today_ist]
+        f_day = f_df[f_df["timestamp"].dt.tz_convert(IST).dt.date == now_ist().date()].copy()
         if not f_day.empty:
-            tp = (
-                pd.to_numeric(f_day["high"], errors="coerce")
-                + pd.to_numeric(f_day["low"], errors="coerce")
-                + pd.to_numeric(f_day["close"], errors="coerce")
-            ) / 3.0
-            vol = pd.to_numeric(f_day["volume"], errors="coerce").fillna(0.0)
-            c_pv = (tp * vol).cumsum()
-            c_vol = vol.cumsum()
-            seeded = []
-            for ts_v, cl_v, pv_v, v_v in zip(f_day["timestamp"], f_day["close"], c_pv, c_vol):
-                if finite(cl_v) and finite(pv_v) and float(v_v) > 0:
-                    seeded.append({
-                        "time_ist": ts_v.tz_convert(IST).strftime("%H:%M"),
-                        "fut_px": round(float(cl_v), 2),
-                        "vwap_px": round(float(pv_v) / float(v_v), 2),
-                        "spot_px": round(float(spot_ltp), 2) if (finite(spot_ltp) and float(spot_ltp) > 0) else round(float(cl_v), 2),
-                    })
-            if seeded:
-                hist = seeded[-45:]
+            f_idx = f_day.set_index("timestamp")
+            agg_spec = {"high": "max", "low": "min", "close": "last", "volume": "sum"}
+            if "oi" in f_idx.columns:
+                agg_spec["oi"] = "last"
+            f15 = f_idx.resample("15min", label="left", closed="left").agg(agg_spec).dropna(subset=["close"]).reset_index()
+            if not f15.empty:
+                tp15 = (
+                    pd.to_numeric(f15["high"], errors="coerce")
+                    + pd.to_numeric(f15["low"], errors="coerce")
+                    + pd.to_numeric(f15["close"], errors="coerce")
+                ) / 3.0
+                vol15 = pd.to_numeric(f15["volume"], errors="coerce").fillna(0.0)
+                c_pv15 = (tp15 * vol15).cumsum()
+                c_vol15 = vol15.cumsum()
+                seeded15 = []
+                for ts_v, cl_v, pv_v, v_v in zip(f15["timestamp"], f15["close"], c_pv15, c_vol15):
+                    if finite(cl_v) and finite(pv_v) and float(v_v) > 0:
+                        hm15 = ts_v.tz_convert(IST).strftime("%H:%M")
+                        sp_val = spot_log.get(hm15)
+                        if sp_val is None and finite(spot_ltp) and float(spot_ltp) > 0:
+                            sp_val = round(float(spot_ltp), 2)
+                        seeded15.append({
+                            "time_ist": hm15,
+                            "fut_px": round(float(cl_v), 2),
+                            "vwap_px": round(float(pv_v) / float(v_v), 2),
+                            "spot_px": sp_val,
+                        })
+                if seeded15:
+                    hist = seeded15[-40:]
 
-    t_now_str = now_ist().strftime("%H:%M:%S")
     if finite(fut_ltp) and float(fut_ltp) > 0 and finite(fut_vwap) and float(fut_vwap) > 0:
+        sp_now_val = round(float(spot_ltp), 2) if (finite(spot_ltp) and float(spot_ltp) > 0) else None
         last_pt = {
             "time_ist": t_now_str,
             "fut_px": round(float(fut_ltp), 2),
             "vwap_px": round(float(fut_vwap), 2),
-            "spot_px": round(float(spot_ltp), 2) if (finite(spot_ltp) and float(spot_ltp) > 0) else round(float(fut_ltp), 2),
+            "spot_px": sp_now_val,
         }
         if hist and hist[-1]["time_ist"] == t_now_str:
             hist[-1] = last_pt
         else:
-            hist = (hist + [last_pt])[-50:]
+            hist = (hist + [last_pt])[-45:]
 
     st.session_state[history_key] = hist
 
@@ -1354,10 +1388,9 @@ def render_fut_vwap_mini_chart(
     vwap_vs_spot = round(float(fut_vwap) - float(spot_ltp), 2) if (finite(fut_vwap) and finite(spot_ltp) and float(spot_ltp) > 0) else np.nan
 
     sess_ref = spot_open
-    if sess_ref is None and "candles" in st.session_state and not st.session_state["candles"].empty:
+    if sess_ref is None and "candles" in st.session_state and st.session_state["candles"] is not None and not st.session_state["candles"].empty:
         c_df = st.session_state["candles"]
-        today_ist = now_ist().date()
-        c_day = c_df[c_df["timestamp"].dt.tz_convert(IST).dt.date == today_ist]
+        c_day = c_df[c_df["timestamp"].dt.tz_convert(IST).dt.date == now_ist().date()]
         if not c_day.empty:
             sess_ref = float(c_day.iloc[0]["open"])
     if sess_ref is None or not finite(sess_ref) or float(sess_ref) <= 0:
@@ -1367,22 +1400,22 @@ def render_fut_vwap_mini_chart(
 
     if finite(vwap_vs_spot):
         if vwap_vs_spot > 0:
-            dir_badge = f"🔴 Red Arrow ↑: VWAP Nifty 50 to +{vwap_vs_spot:.2f} pts Upar"
+            dir_badge = f"15m Mini Chart · 🔴 Red Arrow ↑: VWAP Nifty 50 to +{vwap_vs_spot:.2f} pts Upar"
         elif vwap_vs_spot < 0:
-            dir_badge = f"🟢 Green Arrow ↓: VWAP Nifty 50 to {vwap_vs_spot:.2f} pts Niche (Buy Side)"
+            dir_badge = f"15m Mini Chart · 🟢 Green Arrow ↓: VWAP Nifty 50 to {vwap_vs_spot:.2f} pts Niche"
         else:
-            dir_badge = "⚪ VWAP == Nifty 50 (0.00 pts)"
+            dir_badge = "15m Mini Chart · ⚪ VWAP == Nifty 50 (0.00 pts)"
     else:
-        dir_badge = "⏳ Live VWAP / Nifty 50 data di udeek"
+        dir_badge = "15m Mini Chart · ⏳ Live VWAP / Nifty 50 data di udeek"
 
     m1, m2, m3 = st.columns(3)
     m1.metric(
-        f"{fut_sym} Price",
+        f"15m {fut_sym} Price",
         f"{fut_ltp:,.2f}" if finite(fut_ltp) else "N/A",
         f"{fut_vs_vwap:+.2f} vs VWAP" if finite(fut_vs_vwap) else "Waiting",
     )
     m2.metric(
-        "VWAP (hlc3)",
+        "15m VWAP (hlc3)",
         f"{fut_vwap:,.2f}" if finite(fut_vwap) else "N/A",
         f"{vwap_vs_spot:+.2f} vs Nifty 50" if finite(vwap_vs_spot) else "Live",
     )
@@ -1396,33 +1429,33 @@ def render_fut_vwap_mini_chart(
     if len(hist) >= 2:
         h_df = pd.DataFrame(hist)
         fig = go.Figure()
-        if "spot_px" in h_df.columns and h_df["spot_px"].nunique() > 1:
+        if "spot_px" in h_df.columns and pd.to_numeric(h_df["spot_px"], errors="coerce").notna().any():
             fig.add_trace(go.Scatter(
                 x=h_df["time_ist"],
-                y=h_df["spot_px"],
+                y=pd.to_numeric(h_df["spot_px"], errors="coerce"),
                 mode="lines",
                 name="Nifty 50",
-                line=dict(width=2.0, color="#131722"),
+                connectgaps=True,
+                line=dict(width=2.2, color="#131722"),
             ))
         fig.add_trace(go.Scatter(
             x=h_df["time_ist"],
-            y=h_df["fut_px"],
+            y=pd.to_numeric(h_df["fut_px"], errors="coerce"),
             mode="lines",
-            name="Nifty 50 Fut",
+            name="Nifty 50 Fut (15m)",
             line=dict(width=2.2, color="#2962ff"),
         ))
         fig.add_trace(go.Scatter(
             x=h_df["time_ist"],
-            y=h_df["vwap_px"],
+            y=pd.to_numeric(h_df["vwap_px"], errors="coerce"),
             mode="lines",
-            name="VWAP",
+            name="15m VWAP",
             line=dict(width=2.0, color="#e91e63"),
         ))
 
         x_end = h_df["time_ist"].iloc[-1]
         if finite(spot_ltp) and float(spot_ltp) > 0 and finite(fut_vwap) and float(fut_vwap) > 0:
             if float(fut_vwap) > float(spot_ltp):
-                # VWAP is above Nifty 50 -> Red arrow from Nifty 50 pointing UP toward VWAP
                 fig.add_annotation(
                     x=x_end,
                     y=float(fut_vwap),
@@ -1439,7 +1472,6 @@ def render_fut_vwap_mini_chart(
                     arrowcolor="#d32f2f",
                 )
             elif float(fut_vwap) < float(spot_ltp):
-                # VWAP is below Nifty 50 -> Green arrow from VWAP pointing DOWN toward Nifty 50
                 fig.add_annotation(
                     x=x_end,
                     y=float(spot_ltp),
@@ -1466,10 +1498,10 @@ def render_fut_vwap_mini_chart(
         st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
     else:
         st.caption(
-            f"Nifty 50 `{spot_ltp:,.2f}` | Fut `{fut_ltp:,.2f}` | VWAP `{fut_vwap:,.2f}` | "
+            f"15m Nifty 50 `{spot_ltp:,.2f}` | Fut `{fut_ltp:,.2f}` | VWAP `{fut_vwap:,.2f}` | "
             f"VWAP vs Nifty 50 `{vwap_vs_spot:+.2f}` | Nifty 50 vs Session `{nifty_vs_sess:+.2f}`"
             if (finite(fut_ltp) and finite(fut_vwap) and finite(nifty_vs_sess))
-            else "Live data collect ho reha hai — thode hi seconds vich chart te arrows update ho jaange."
+            else "15m live data collect ho reha hai — thode hi seconds vich chart te arrows update ho jaange."
         )
 
 
@@ -1598,27 +1630,113 @@ tabs = st.tabs([
 
 # ==================== TAB 1: PRO SIGNAL DESK ====================
 with tabs[0]:
-    c_btn1, c_btn2 = st.columns([2, 1])
-    expiry_choice = c_btn2.selectbox("Option Expiry", ["Current Expiry (Nearest)", "Next Expiry (2nd)", "Monthly / 3rd Expiry"], index=0)
+    c_exp_row1, c_exp_row2 = st.columns([2, 1])
+    expiry_choice = c_exp_row2.selectbox("Option Expiry", ["Current Expiry (Nearest)", "Next Expiry (2nd)", "Monthly / 3rd Expiry"], index=0)
     st.session_state["selected_expiry_choice"] = expiry_choice
 
-    manual_eval = c_btn1.button(
-        "🔄 Fetch 5m/15m Candles + Futures OI + Option Chain & Evaluate Signal",
+    b_5m, b_15m = st.columns(2)
+    fetch_05_btn = b_5m.button(
+        "🔄 Fetch 05m Candles + OI & Evaluate 05m",
+        disabled=not (consent and client),
+        type="primary",
+        use_container_width=True,
+    )
+    fetch_15_btn = b_15m.button(
+        "🔄 Fetch 15m Candles + OI & Evaluate 15m",
         disabled=not (consent and client),
         type="primary",
         use_container_width=True,
     )
 
-    if manual_eval:
+    def _eval_single_tf(tf_min: int):
+        c_5_curr = fetch_combined_candles(client, underlying, interval=5, lookback_days=7)
+        c_15_curr = fetch_combined_candles(client, underlying, interval=15, lookback_days=10)
+        fut_m = resolve_nearest_nifty_future()
+        fut_5m_curr = pd.DataFrame()
+        if fut_m:
+            try:
+                f_enc = quote(fut_m["instrument_key"], safe="")
+                raw_f1 = parse_candles(client.get(f"/v3/historical-candle/intraday/{f_enc}/minutes/1"))
+                fut_5m_curr = resample_futures_oi(remove_incomplete_candle(raw_f1, 1), target_minutes=5)
+            except Exception:
+                fut_5m_curr = pd.DataFrame()
+        exp_dates, all_contracts = resolve_option_expiries(client, underlying)
+        exp_idx = 0 if "Current" in expiry_choice else (1 if "Next" in expiry_choice else 2)
+        selected_expiry = exp_dates[min(exp_idx, len(exp_dates) - 1)]
+        contracts_curr = [c for c in all_contracts if str(c.get("expiry", "")).startswith(selected_expiry)]
+        chain_curr = load_chain(client, underlying, selected_expiry)
+
+        ind_5 = indicators(c_5_curr, futures_df=fut_5m_curr)
+        ind_15 = indicators(c_15_curr, futures_df=fut_5m_curr)
+        st.session_state["candles"] = ind_5
+        st.session_state["candles15"] = ind_15
+        st.session_state["fut_5m"] = fut_5m_curr
+        st.session_state["fut_meta"] = fut_m
+        st.session_state["chain"] = chain_curr
+        st.session_state["contracts"] = contracts_curr
+
+        if tf_min == 5:
+            r5 = ind_5.iloc[-1]
+            b_pts = int(sum([r5.close > r5.ema_21, r5.ema_9 > r5.ema_21, r5.close > r5.vwap, int(r5.st_dir) == 1, r5.macd > r5.macd_signal, 52.0 <= r5.rsi_14 <= 70.0]))
+            s_pts = int(sum([r5.close < r5.ema_21, r5.ema_9 < r5.ema_21, r5.close < r5.vwap, int(r5.st_dir) == -1, r5.macd < r5.macd_signal, 30.0 <= r5.rsi_14 <= 48.0]))
+            bias_5 = "BULLISH" if (b_pts >= 5 and float(r5.adx_14) >= 20.0) else ("BEARISH" if (s_pts >= 5 and float(r5.adx_14) >= 20.0) else "NEUTRAL / CHOP")
+            st.session_state["eval_05m"] = {
+                "bias": bias_5,
+                "bull_6": b_pts,
+                "bear_6": s_pts,
+                "adx_14": round(float(r5.adx_14), 1) if finite(r5.adx_14) else np.nan,
+                "updated_ist": now_ist().strftime("%H:%M:%S IST"),
+            }
+        else:
+            r15 = ind_15.iloc[-1]
+            b_15 = int(sum([r15.close > r15.ema_21, r15.ema_9 > r15.ema_21, int(r15.st_dir) == 1, r15.macd > r15.macd_signal]))
+            s_15 = int(sum([r15.close < r15.ema_21, r15.ema_9 < r15.ema_21, int(r15.st_dir) == -1, r15.macd < r15.macd_signal]))
+            bias_15 = "BULLISH" if (b_15 >= 3 and float(r15.adx_14) >= 16.0) else ("BEARISH" if (s_15 >= 3 and float(r15.adx_14) >= 16.0) else "NEUTRAL / CHOP")
+            st.session_state["eval_15m"] = {
+                "bias": bias_15,
+                "bull_4": b_15,
+                "bear_4": s_15,
+                "adx_14": round(float(r15.adx_14), 1) if finite(r15.adx_14) else np.nan,
+                "updated_ist": now_ist().strftime("%H:%M:%S IST"),
+            }
+
+        run_full_signal_evaluation(
+            client, underlying, expiry_choice, require_oi_gate,
+            risk_budget, max_spread, tg_token, tg_chat, force_manual=True
+        )
+
+    if fetch_05_btn:
         try:
-            with st.spinner("Fetching multi-day 5m & 15m candles, NIFTY Futures OI & VWAP, PDH/PDL, and Option Chain..."):
-                run_full_signal_evaluation(
-                    client, underlying, expiry_choice, require_oi_gate,
-                    risk_budget, max_spread, tg_token, tg_chat, force_manual=True
-                )
-            st.success("V9.1 MTF + OI-Confirmed Signal Evaluated!")
+            with st.spinner("Fetching 05m candles + OI & evaluating 05m..."):
+                _eval_single_tf(5)
+            st.success("05m Candles + OI Evaluated!")
         except Exception as exc:
-            st.error(f"Fetch/Evaluation failed: {exc}")
+            st.error(f"05m Fetch/Evaluation failed: {exc}")
+
+    if fetch_15_btn:
+        try:
+            with st.spinner("Fetching 15m candles + OI & evaluating 15m..."):
+                _eval_single_tf(15)
+            st.success("15m Candles + OI Evaluated!")
+        except Exception as exc:
+            st.error(f"15m Fetch/Evaluation failed: {exc}")
+
+    e5 = st.session_state.get("eval_05m")
+    e15 = st.session_state.get("eval_15m")
+    if e5 or e15:
+        tf_s1, tf_s2 = st.columns(2)
+        if e5:
+            tf_s1.info(
+                f"**05m Check:** `{e5['bias']}` | Bull `{e5['bull_6']}/6` · Bear `{e5['bear_6']}/6` · ADX `{e5['adx_14']}` ({e5['updated_ist']})"
+            )
+        else:
+            tf_s1.caption("**05m Check:** Haje fetch nahi hoya")
+        if e15:
+            tf_s2.info(
+                f"**15m Check:** `{e15['bias']}` | Bull `{e15['bull_4']}/4` · Bear `{e15['bear_4']}/4` · ADX `{e15['adx_14']}` ({e15['updated_ist']})"
+            )
+        else:
+            tf_s2.caption("**15m Check:** Haje fetch nahi hoya")
 
     def render_signal_desk_body():
         if auto_eval_signal and (consent and client) and "candles" in st.session_state:
